@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.2.1
+ Staged-Reboot.ps1  -  version 2.3.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -168,8 +168,10 @@ the top shows every wave in run order with its servers.
                                  tasks). Only has an effect with -Live.
   -ExpectedBuildsPath <path>     Optional. CSV with the build every Windows
                                  version must have after this month's
-                                 update (section 7a). Without it, servers
-                                 are compared with each other.
+                                 update (section 7a). Default: the file
+                                 expected_builds.csv in the script's own
+                                 folder, when it exists. With no file at
+                                 all, servers are compared with each other.
   -LogLevel Info|Debug|Trace     Detail in the debug bundle. Default Trace.
                                    Info  - same lines as the console
                                    Debug - + timings, server/SQL/cluster
@@ -218,7 +220,9 @@ Open PowerShell as administrator on the admin host.
 
      C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live -RebootAll
 
-4) Live run with this month's expected builds (recommended every month):
+4) Live run with this month's expected builds (recommended every month).
+   The -ExpectedBuildsPath below is optional when the file is
+   C:\Scripts\stage-reboot\expected_builds.csv - it is picked up by itself:
 
      C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live -ExpectedBuildsPath C:\Scripts\stage-reboot\expected_builds.csv
 
@@ -295,7 +299,11 @@ ntoskrnl.exe file version is used instead.
 
 The build is compared with a baseline for that Windows version:
 
-  With -ExpectedBuildsPath (recommended)
+  With an expected builds file (recommended)
+    The script uses -ExpectedBuildsPath, or else expected_builds.csv in its
+    own folder (C:\Scripts\stage-reboot) when that file exists. The log
+    says which file was used. A file older than 35 days gets a WARN line
+    (probably last month's - run Update-ExpectedBuilds.ps1).
     You write down, once a month, the build each Windows version must have
     after this month's cumulative update:
 
@@ -563,6 +571,9 @@ Server always "Skipped (no reboot required)" with NeedsReboot Unknown
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.3.0  expected_builds.csv next to the script is used automatically when
+         -ExpectedBuildsPath is left out; WARN when the file is older than
+         35 days.
   2.2.1  New companion script Update-ExpectedBuilds.ps1 (1.0.0): writes
          expected_builds.csv from SCCM. Default folder C:\Scripts\stage-reboot.
          Cleanup: while waiting for a reboot only the boot time is checked

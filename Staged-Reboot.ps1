@@ -59,10 +59,13 @@
         Windows Server 2022,20348.2762
     "build" is CurrentBuild.UBR as winver shows it (10.0. prefix optional);
     the os column is only a label - servers are matched by build number.
-    A server below its expected build is reported BEHIND. Without this file
-    every server is compared with the newest build of the same Windows
-    version found in this run (catches servers left behind, but not a month
-    where all of them missed the update).
+    A server below its expected build is reported BEHIND.
+    When left out, expected_builds.csv in the script's own folder is used if
+    it exists (write it with Update-ExpectedBuilds.ps1). A file older than 35
+    days gets a WARN line. With no file at all, every server is compared
+    with the newest build of the same Windows version found in this run
+    (catches servers left behind, but not a month where all of them missed
+    the update).
 
 .PARAMETER LogLevel
     Detail written to the debug bundle (the console always shows Info):
@@ -173,7 +176,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.2.1'
+$ScriptVersion = '2.3.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -1859,8 +1862,20 @@ try {
     }
 
     # --- Expected builds (optional): OS build number -> UBR this month's update must reach ---
+    # Without -ExpectedBuildsPath, expected_builds.csv next to this script is used when it exists.
     $ExpectedBuilds = @{}
+    if (-not $ExpectedBuildsPath) {
+        $DefaultBuildsPath = Join-Path $PSScriptRoot 'expected_builds.csv'
+        if (Test-Path -LiteralPath $DefaultBuildsPath -PathType Leaf) {
+            $ExpectedBuildsPath = $DefaultBuildsPath
+            Write-Log "No -ExpectedBuildsPath given: using $DefaultBuildsPath" 'INFO' -Code 'build.file.default'
+        }
+    }
     if ($ExpectedBuildsPath) {
+        $BuildsAge = [int]((Get-Date) - (Get-Item -LiteralPath $ExpectedBuildsPath).LastWriteTime).TotalDays
+        if ($BuildsAge -gt 35) {
+            Write-Log "Expected builds file is $BuildsAge days old - it may be last month's. Run Update-ExpectedBuilds.ps1 first." 'WARN' -Code 'build.file.old'
+        }
         $BuildRows = @(Import-Csv -LiteralPath $ExpectedBuildsPath)
         if ($BuildRows.Count -eq 0 -or @($BuildRows[0].PSObject.Properties.Name) -notcontains 'build') {
             Stop-Run "Expected builds file $ExpectedBuildsPath needs columns 'os,build' and at least one row. Nothing was changed."
@@ -1882,7 +1897,7 @@ try {
             Write-Log "Expected build: $($ExpectedBuilds[$B].Label) -> 10.0.$B.$($ExpectedBuilds[$B].Ubr) or newer" 'INFO' -Code 'build.expected'
         }
     } else {
-        Write-Log "No -ExpectedBuildsPath: each server's build is compared with the newest build of the same Windows version in this run." 'INFO' -Code 'build.fleet'
+        Write-Log "No expected builds file (no -ExpectedBuildsPath, no expected_builds.csv next to the script): each server's build is compared with the newest build of the same Windows version in this run." 'INFO' -Code 'build.fleet'
     }
 
     # --- SQL_AG prerequisites ---
