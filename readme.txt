@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.6.1
+ Staged-Reboot.ps1  -  version 2.6.2
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -343,10 +343,18 @@ The build is compared with a baseline for that Windows version:
     Easiest: let Update-ExpectedBuilds.ps1 write it from SCCM (below).
     By hand: the title of the month's cumulative update
     KB article says "(OS Build 20348.xxxx)"; or the build of a server you
-    already updated (winver). The "os" column is only a label - servers
-    are matched by the build number before the dot. "10.0." in front is
-    allowed. A Windows version that appears in the run but not in the file
-    is reported as NO BASELINE.
+    already updated (winver). Servers are matched by the build number
+    before the dot. "10.0." in front is allowed. The "os" column is a
+    label, with one rule: a label WITHOUT the word "Server" makes the line
+    a CLIENT line. Windows 11 24H2 and Server 2025 share build 26100 but
+    get different monthly builds, so a client (OS name without "Server";
+    Windows 11 still calls itself "Windows 10 ...") is only compared with
+    a client line, e.g.:
+
+      Windows 11 24H2,26100.xxxx
+
+    A Windows version that appears in the run but not in the file is
+    reported as NO BASELINE (for a client: "build 26100 client").
 
   Writing the file from SCCM: Update-ExpectedBuilds.ps1
     Run it after the month's cumulative updates are deployed in SCCM and
@@ -362,7 +370,8 @@ The build is compared with a baseline for that Windows version:
     registry is disabled. The build most of them have wins (tie: the
     lower one). SCCM itself has no build numbers, that is why it reads
     servers. Extra columns kb,released are written for people; this
-    script ignores them.
+    script ignores them. Client lines (os without "Server") are not
+    read from SCCM: the ones already in the file are kept as they are.
     A version it cannot confirm is left OUT of the file (fail-safe: its
     servers show NO BASELINE instead of passing against an old build).
     The old file is kept as expected_builds.csv.bak. Console only, no log
@@ -623,6 +632,10 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.6.2  Build check keeps client and server Windows apart: a Windows 11
+         client (build 26100) is no longer compared with the Server 2025
+         baseline. Client lines in the expected builds file: os label
+         without "Server". Update-ExpectedBuilds.ps1 1.6.0 keeps them.
   2.6.1  Run folder and bundle zip names also show the mode (DRYRUN /
          LIVE) and the waves CSV name.
   2.6.0  Third way to read the OS build and pending-reboot flags: WMI

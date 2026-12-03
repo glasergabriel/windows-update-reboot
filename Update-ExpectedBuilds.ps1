@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Update-ExpectedBuilds.ps1 - version 1.5.0
+# Update-ExpectedBuilds.ps1 - version 1.6.0
 
 <#
 .SYNOPSIS
@@ -73,12 +73,14 @@
     Also shows which reference servers were read.
 
 .NOTES
-    Version 1.5.0. Windows PowerShell 5.1.
+    Version 1.6.0. Windows PowerShell 5.1.
     Needs: read access to the SCCM SMS Provider (WMI/DCOM to SiteServer),
     and the same access to servers that Staged-Reboot.ps1 needs: remote
     registry (TCP 445), or PowerShell remoting (WinRM, TCP 5985) when the
     Remote Registry service is disabled. Run it as the same admin account.
     Windows Server 2012 R2 and older are not covered.
+    Client lines already in the file (os label without "Server", e.g.
+    "Windows 11 24H2,26100.xxxx") are kept as they are, not read from SCCM.
 #>
 [CmdletBinding()]
 param(
@@ -321,7 +323,14 @@ if ($Rows.Count -eq 0) {
     Write-Host "No build confirmed - $OutputPath not changed." -ForegroundColor Red
     exit 1
 }
-$Lines = @('os,build,kb,released') + @($Rows | ForEach-Object { "$($_.os),$($_.build),$($_.kb),$($_.released)" })
+# Client rows (os label without "Server", e.g. "Windows 11 24H2") are not
+# covered here - they are kept as they are, so a hand-added line survives.
+$Kept = @()
+if (Test-Path -LiteralPath $OutputPath) {
+    $Kept = @(Import-Csv -LiteralPath $OutputPath | Where-Object { "$($_.os)".Trim() -and "$($_.os)" -notmatch 'Server' })
+    foreach ($K in $Kept) { Write-Host "  $($K.os): $($K.build) - client line kept from the current file (not checked against SCCM)" }
+}
+$Lines = @('os,build,kb,released') + @(@($Rows) + $Kept | ForEach-Object { "$($_.os),$($_.build),$($_.kb),$($_.released)" })
 
 if ($NoWrite) {
     Write-Host "`n-NoWrite: $OutputPath not changed. It would contain:"

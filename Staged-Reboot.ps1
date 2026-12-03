@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.6.1   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.6.2   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -182,7 +182,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.6.1'
+$ScriptVersion = '2.6.2'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -821,6 +821,20 @@ function Get-RemoteOsInfo {
         return [PSCustomObject]@{ Build = [int]$Matches[1]; Ubr = [int]$Matches[2]; Version = $Kernel.Trim(); Name = 'Unknown'; Source = 'ntoskrnl'; Error = $Err }
     }
     return [PSCustomObject]@{ Build = $null; Ubr = $null; Version = 'Unknown'; Name = 'Unknown'; Source = 'None'; Error = $Err }
+}
+
+# ------------------------------------------------------------------------------
+# Key for the build baseline. Server and client Windows can share a build
+# number (26100 = Server 2025 AND Windows 11 24H2) but get different monthly
+# UBRs, so a client is never compared with the server baseline.
+# Client = a known OS name without "Server" (Windows 11 still names itself
+# "Windows 10 ..." in the registry). Unknown name (ntoskrnl fallback) = server.
+# Returns "26100" for servers, "26100 client" for clients.
+# ------------------------------------------------------------------------------
+function Get-BuildKey {
+    param([int]$Build, [string]$OsName)
+    if ($OsName -and $OsName -ne 'Unknown' -and $OsName -notmatch 'Server') { return "$Build client" }
+    return "$Build"
 }
 
 # ------------------------------------------------------------------------------
@@ -2075,13 +2089,17 @@ try {
             if ($Text -notmatch '^(?:10\.0\.)?(\d{4,6})\.(\d+)$') {
                 Stop-Run "Expected builds file line ${Line}: build '$Text' is not like 20348.2762. Nothing was changed."
             }
-            $B = [int]$Matches[1]
-            if ($ExpectedBuilds.ContainsKey($B)) { Stop-Run "Expected builds file line ${Line}: build $B is listed twice. Nothing was changed." }
-            $ExpectedBuilds[$B] = [PSCustomObject]@{ Ubr = [int]$Matches[2]; Label = "$($R.os)".Trim() }
+            $B     = [int]$Matches[1]
+            $Label = "$($R.os)".Trim()
+            # A row whose os label names no "Server" (e.g. "Windows 11 24H2") is for clients
+            $Key   = Get-BuildKey -Build $B -OsName $(if ($Label) { $Label } else { 'Server' })
+            if ($ExpectedBuilds.ContainsKey($Key)) { Stop-Run "Expected builds file line ${Line}: build $Key is listed twice. Nothing was changed." }
+            $ExpectedBuilds[$Key] = [PSCustomObject]@{ Build = $B; Ubr = [int]$Matches[2]; Label = $Label }
         }
         if ($ExpectedBuilds.Count -eq 0) { Stop-Run "Expected builds file $ExpectedBuildsPath has no build values. Nothing was changed." }
-        foreach ($B in ($ExpectedBuilds.Keys | Sort-Object)) {
-            Write-Log "Expected build: $($ExpectedBuilds[$B].Label) -> 10.0.$B.$($ExpectedBuilds[$B].Ubr) or newer" 'INFO' -Code 'build.expected'
+        foreach ($Key in ($ExpectedBuilds.Keys | Sort-Object)) {
+            $E = $ExpectedBuilds[$Key]
+            Write-Log "Expected build: $($E.Label) -> 10.0.$($E.Build).$($E.Ubr) or newer" 'INFO' -Code 'build.expected'
         }
     } else {
         Write-Log "No expected builds file (no -ExpectedBuildsPath, no expected_builds.csv next to the script): each server's build is compared with the newest build of the same Windows version in this run." 'INFO' -Code 'build.fleet'
@@ -2329,34 +2347,38 @@ try {
     $Ctx.Server = ''
 
     # --- Build check: does every server run the latest build after the updates? ---
-    # Baseline per Windows build number (20348 = Server 2022, ...): the expected
-    # builds file, or else the newest UBR of that build among the servers of this run.
+    # Baseline per Windows build number (20348 = Server 2022, ...) and edition
+    # class (server / client, see Get-BuildKey): the expected builds file, or
+    # else the newest UBR of that build among the servers of this run.
     $FleetMax   = @{}
     $FleetCount = @{}
     foreach ($P in $PostData.Values) {
         if ($null -eq $P -or $null -eq $P.OsBuild) { continue }
-        $FleetCount[$P.OsBuild] = 1 + [int]$FleetCount[$P.OsBuild]
-        if (-not $FleetMax.ContainsKey($P.OsBuild) -or $P.OsUbr -gt $FleetMax[$P.OsBuild]) { $FleetMax[$P.OsBuild] = $P.OsUbr }
+        $Key = Get-BuildKey -Build $P.OsBuild -OsName $P.OsName
+        $FleetCount[$Key] = 1 + [int]$FleetCount[$Key]
+        if (-not $FleetMax.ContainsKey($Key) -or $P.OsUbr -gt $FleetMax[$Key].Ubr) { $FleetMax[$Key] = [PSCustomObject]@{ Build = $P.OsBuild; Ubr = $P.OsUbr } }
     }
-    # One baseline table either way: build number -> expected UBR (+ note for the report)
+    # One baseline table either way: build key -> expected UBR (+ note for the report)
     $Baseline = @{}
     if ($ExpectedBuilds.Count -gt 0) {
-        foreach ($B in $ExpectedBuilds.Keys) { $Baseline[$B] = [PSCustomObject]@{ Ubr = $ExpectedBuilds[$B].Ubr; Note = '' } }
+        foreach ($Key in $ExpectedBuilds.Keys) { $Baseline[$Key] = [PSCustomObject]@{ Ubr = $ExpectedBuilds[$Key].Ubr; Note = '' } }
     } else {
-        foreach ($B in ($FleetMax.Keys | Sort-Object)) {
-            $Baseline[$B] = [PSCustomObject]@{ Ubr = $FleetMax[$B]; Note = " (newest of $($FleetCount[$B]) in this run)" }
-            Write-Log "[Build] Newest build in this run for Windows build $B : 10.0.$B.$($FleetMax[$B]) ($($FleetCount[$B]) server(s))" 'INFO' -Code 'build.fleet.max'
+        foreach ($Key in ($FleetMax.Keys | Sort-Object)) {
+            $F = $FleetMax[$Key]
+            $Baseline[$Key] = [PSCustomObject]@{ Ubr = $F.Ubr; Note = " (newest of $($FleetCount[$Key]) in this run)" }
+            Write-Log "[Build] Newest build in this run for Windows build $Key : 10.0.$($F.Build).$($F.Ubr) ($($FleetCount[$Key]) server(s))" 'INFO' -Code 'build.fleet.max'
         }
     }
     foreach ($Row in $Summary) {
         $Ctx.Server = $Row.Server
         $P        = $PostData[$Row.Server]
         $St       = $State[$Row.Server]
-        $Base     = if ($null -ne $P -and $null -ne $P.OsBuild) { $Baseline[$P.OsBuild] } else { $null }
+        $Key      = if ($null -ne $P -and $null -ne $P.OsBuild) { Get-BuildKey -Build $P.OsBuild -OsName $P.OsName } else { $null }
+        $Base     = if ($Key) { $Baseline[$Key] } else { $null }
         $Expected = if ($Base) { "10.0.$($P.OsBuild).$($Base.Ubr)$($Base.Note)" } else { '' }
         $Check    = if ($null -eq $P)               { 'Unknown (unreachable)' }
                     elseif ($null -eq $P.OsBuild)   { 'Unknown (build not readable)' }
-                    elseif ($null -eq $Base)        { "NO BASELINE (build $($P.OsBuild) not in the expected builds file)" }
+                    elseif ($null -eq $Base)        { "NO BASELINE (build $Key not in the expected builds file)" }
                     elseif ($P.OsUbr -ge $Base.Ubr) { 'OK' }
                     else                            { 'BEHIND' }
         # Not rebooted yet and an UPDATE is waiting for the reboot: the new build only shows after it
