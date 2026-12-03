@@ -165,8 +165,10 @@ param(
 #
 # Requirements on the targets:
 # - Admin share (C$) and IPC$ reachable over TCP 445 with the caller's Kerberos SSO
-# - Remote Registry service running (pending-reboot detection only; if it is
-#   unavailable the flag is reported as "Unknown" instead of a false "False")
+# - Remote Registry service running, OR PowerShell remoting (WinRM, TCP 5985)
+#   enabled: OS build and pending-reboot flags. If both fail the flag is
+#   reported as "Unknown" instead of a false "False"
+# - Optional: RPC to the Event Log service (exact boot time, events in the log)
 # - SQL_AG waves: see Get-Help .\Staged-Reboot.ps1 -Full (NOTES)
 #
 # Keep this file pure ASCII (or save it as UTF-8 with BOM) when editing it:
@@ -176,7 +178,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.3.1'
+$ScriptVersion = '2.4.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -812,6 +814,59 @@ function Get-RemoteOsInfo {
 }
 
 # ------------------------------------------------------------------------------
+# Same values as Get-RemoteOsInfo + Get-PendingRebootState, read ON the server
+# through PowerShell remoting (WinRM, TCP 5985). Used when the Remote Registry
+# service is disabled (common hardening). Returns Os and Pending objects in the
+# same shape as those functions, or Error (text) on failure.
+# After a failure the server is not tried again for 5 minutes: a WinRM port
+# dropped by a firewall costs the full open timeout on every status check.
+# ------------------------------------------------------------------------------
+$WinRmFailures = @{}
+$WinRmOptions  = New-PSSessionOption -OpenTimeout 15000 -OperationTimeout 30000 -NoMachineProfile
+
+function Get-StateViaWinRm {
+    param([string]$ComputerName)
+    $Failure = $WinRmFailures[$ComputerName]
+    if ($null -ne $Failure -and ((Get-Date) - $Failure.At).TotalMinutes -lt 5) {
+        return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Failure.Reason }
+    }
+    try {
+        $R = Invoke-Command -ComputerName $ComputerName -SessionOption $WinRmOptions -ErrorAction Stop -ScriptBlock {
+            $Cv   = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+            $Pfro = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -ErrorAction SilentlyContinue).PendingFileRenameOperations
+            $Base = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion'
+            [PSCustomObject]@{
+                Build          = "$($Cv.CurrentBuildNumber)"
+                Ubr            = "$($Cv.UBR)"
+                Name           = "$($Cv.ProductName)"
+                Display        = "$(if ($Cv.DisplayVersion) { $Cv.DisplayVersion } else { $Cv.ReleaseId })"
+                PfroCount      = @($Pfro | Where-Object { $_ }).Count
+                RebootPending  = Test-Path "$Base\Component Based Servicing\RebootPending"
+                RebootRequired = Test-Path "$Base\WindowsUpdate\Auto Update\RebootRequired"
+            }
+        }
+        if ($R.Build -notmatch '^\d+$' -or $R.Ubr -notmatch '^\d+$') { throw "CurrentBuildNumber '$($R.Build)' / UBR '$($R.Ubr)' not usable" }
+    } catch {
+        $Reason = "PowerShell remoting failed: $(Get-InnermostMessage $_.Exception)"
+        $WinRmFailures[$ComputerName] = [PSCustomObject]@{ At = Get-Date; Reason = $Reason }
+        return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Reason }
+    }
+    $WinRmFailures.Remove($ComputerName)
+
+    $Name = $R.Name
+    if ($R.Display) { $Name = "$Name ($($R.Display))" }
+    $Os = [PSCustomObject]@{ Build = [int]$R.Build; Ubr = [int]$R.Ubr; Version = "10.0.$($R.Build).$($R.Ubr)"; Name = $Name; Source = 'WinRM'; Error = $null }
+
+    $Reasons = New-Object System.Collections.Generic.List[string]
+    if ($R.PfroCount -gt 0) { $Reasons.Add("PendingFileRenameOperations($($R.PfroCount) entries)") }
+    if ($R.RebootPending)   { $Reasons.Add('RebootPending') }
+    if ($R.RebootRequired)  { $Reasons.Add('RebootRequired') }
+    $Pending = [PSCustomObject]@{ NeedsReboot = ($Reasons.Count -gt 0); Reasons = ($Reasons -join ', '); Source = 'WinRM'; RegError = $null }
+
+    return [PSCustomObject]@{ Os = $Os; Pending = $Pending; Error = $null }
+}
+
+# ------------------------------------------------------------------------------
 # Full status over SMB. Throws if the server is not reachable / not authorized.
 # Logs a diagnostic line (timings of every sub-check) at $DiagLevel.
 # -BootOnly (reboot polling): only reachability + boot time; build and
@@ -843,16 +898,28 @@ function Get-ServerStatus {
             try { $Hklm = [Microsoft.Win32.RegistryKey]::OpenRemoteBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $ComputerName) }
             catch { $RegError = Get-InnermostMessage $_.Exception; $Diag.registry_error = $RegError }
             $Diag.registry_open_ms = $Sw.ElapsedMilliseconds
+
+            # Remote Registry off: read the same values through PowerShell remoting
+            $ViaWinRm = $null
+            if ($null -eq $Hklm) {
+                $Sw.Restart()
+                $ViaWinRm = Get-StateViaWinRm -ComputerName $ComputerName
+                $Diag.winrm_ms = $Sw.ElapsedMilliseconds
+                if ($ViaWinRm.Error) {
+                    $Diag.winrm_error = $ViaWinRm.Error
+                    $RegError = "$RegError; $($ViaWinRm.Error)"
+                }
+            }
             try {
                 $Sw.Restart()
-                $Os = Get-RemoteOsInfo -ComputerName $ComputerName -Hklm $Hklm -RegError $RegError
+                $Os = if ($ViaWinRm -and $ViaWinRm.Os) { $ViaWinRm.Os } else { Get-RemoteOsInfo -ComputerName $ComputerName -Hklm $Hklm -RegError $RegError }
                 $Diag.os_ms        = $Sw.ElapsedMilliseconds
                 $Diag.os_name      = $Os.Name
                 $Diag.build_source = $Os.Source
                 if ($Os.Error) { $Diag.os_error = $Os.Error }
 
                 $Sw.Restart()
-                $Pending = Get-PendingRebootState -ComputerName $ComputerName -Hklm $Hklm -RegError $RegError
+                $Pending = if ($ViaWinRm -and $ViaWinRm.Pending) { $ViaWinRm.Pending } else { Get-PendingRebootState -ComputerName $ComputerName -Hklm $Hklm -RegError $RegError }
                 $Diag.pending_ms     = $Sw.ElapsedMilliseconds
                 $Diag.pending_source = $Pending.Source
                 if ($Pending.RegError) { $Diag.pending_error = $Pending.RegError }
@@ -1590,7 +1657,7 @@ function Invoke-Wave {
                 if ($null -eq $Info.NeedsReboot) {
                     # Not rebooted because the script could not tell - that is not "nothing to do"
                     $St.Action = 'Skipped (reboot state unknown)'
-                    Write-Log "[Reboot][$Server] SKIPPED - pending reboot state unknown ($($Info.PendingReasons)). Start the Remote Registry service on the server, or use -RebootAll." 'WARN' -Code 'server.skip.unknown'
+                    Write-Log "[Reboot][$Server] SKIPPED - pending reboot state unknown ($($Info.PendingReasons)). Neither Remote Registry nor PowerShell remoting answered - enable one of them, or use -RebootAll." 'WARN' -Code 'server.skip.unknown'
                 } else {
                     $St.Action = 'Skipped (no reboot required)'
                     Write-Log "[Reboot][$Server] SKIPPED - no reboot required." 'INFO' -Code 'server.skip'
@@ -2255,7 +2322,7 @@ try {
         Write-Log "  !! Build $($S.Server): $($S.VersionAfter) [$($S.OsName)] $($S.BuildCheck)$(if ($S.ExpectedBuild) { ", expected $($S.ExpectedBuild)" })" 'ERROR'
     }
     if ($SkipUnknown.Count -gt 0) {
-        Write-Log "  !! Pending reboot not readable (Remote Registry service?), not rebooted: $(($SkipUnknown | ForEach-Object { $_.Server }) -join ', ')" 'ERROR'
+        Write-Log "  !! Pending reboot not readable (Remote Registry and WinRM failed), not rebooted: $(($SkipUnknown | ForEach-Object { $_.Server }) -join ', ')" 'ERROR'
     }
     if ($StillDrained.Count -gt 0) {
         Write-Log "  !! Restore health file manually on: $(($StillDrained | ForEach-Object { $_.Server }) -join ', ')" 'ERROR'

@@ -9,7 +9,8 @@
          for that version (Preview, Dynamic and .NET updates are skipped).
       2. Asks SCCM which computers report that update as installed.
       3. Reads the real build (CurrentBuildNumber.UBR) from up to -SampleSize
-         of those computers over the remote registry - the same way
+         of those computers over the remote registry (or PowerShell
+         remoting when the registry is disabled) - the same way
          Staged-Reboot.ps1 reads it after a reboot.
       4. Writes the most common build per version to -OutputPath.
 
@@ -70,10 +71,11 @@
     Also shows which reference servers were read.
 
 .NOTES
-    Version 1.4.0. Windows PowerShell 5.1.
+    Version 1.5.0. Windows PowerShell 5.1.
     Needs: read access to the SCCM SMS Provider (WMI/DCOM to SiteServer),
-    and the same remote registry access (TCP 445) to servers that
-    Staged-Reboot.ps1 needs. Run it as the same admin account.
+    and the same access to servers that Staged-Reboot.ps1 needs: remote
+    registry (TCP 445), or PowerShell remoting (WinRM, TCP 5985) when the
+    Remote Registry service is disabled. Run it as the same admin account.
     Windows Server 2012 R2 and older are not covered.
 #>
 [CmdletBinding()]
@@ -137,21 +139,34 @@ function Test-Smb {
     } catch { return $false } finally { $Client.Close() }
 }
 
-# Reads CurrentBuildNumber and UBR over the remote registry. $null on failure.
+# Reads CurrentBuildNumber and UBR over the remote registry, or through
+# PowerShell remoting (WinRM) when the Remote Registry service is disabled.
+# $null on failure.
 function Get-RemoteBuild {
     param([string]$Name)
     $Hklm = $null; $Key = $null
     try {
         $Hklm = [Microsoft.Win32.RegistryKey]::OpenRemoteBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $Name)
         $Key  = $Hklm.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion')
-        if (-not $Key) { return $null }
-        return [PSCustomObject]@{ Build = [int]$Key.GetValue('CurrentBuildNumber'); Ubr = [int]$Key.GetValue('UBR') }
+        if ($Key) { return [PSCustomObject]@{ Build = [int]$Key.GetValue('CurrentBuildNumber'); Ubr = [int]$Key.GetValue('UBR') } }
     } catch {
-        Write-Verbose "  $Name : registry read failed: $($_.Exception.Message)"
-        return $null
+        Write-Verbose "  $Name : registry read failed: $("$($_.Exception.Message)".Trim())"
     } finally {
         if ($Key)  { $Key.Close() }
         if ($Hklm) { $Hklm.Close() }
+    }
+    try {
+        $Opt = New-PSSessionOption -OpenTimeout 15000 -OperationTimeout 30000 -NoMachineProfile
+        $R = Invoke-Command -ComputerName $Name -SessionOption $Opt -ErrorAction Stop -ScriptBlock {
+            $Cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+            [PSCustomObject]@{ Build = "$($Cv.CurrentBuildNumber)"; Ubr = "$($Cv.UBR)" }
+        }
+        if ($R.Build -notmatch '^\d+$' -or $R.Ubr -notmatch '^\d+$') { throw "unusable values '$($R.Build)' / '$($R.Ubr)'" }
+        Write-Verbose "  $Name : read through PowerShell remoting"
+        return [PSCustomObject]@{ Build = [int]$R.Build; Ubr = [int]$R.Ubr }
+    } catch {
+        Write-Verbose "  $Name : PowerShell remoting failed: $("$($_.Exception.Message)".Trim())"
+        return $null
     }
 }
 

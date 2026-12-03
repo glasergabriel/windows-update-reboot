@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.3.1
+ Staged-Reboot.ps1  -  version 2.4.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -86,11 +86,16 @@ The host that runs the script ("admin host")
 
 Network from the admin host to every target
   * TCP 445 (SMB): admin shares C$ and IPC$, Kerberos single sign-on.
-  * Remote Registry service running on the targets (pending-reboot
-    detection and OS build). If it is stopped, the pending flag is
-    "Unknown": the server is skipped as "Skipped (reboot state unknown)"
-    (counts as ATTENTION REQUIRED) unless -RebootAll is used, and the
-    build is taken from the ntoskrnl.exe file version instead.
+  * Remote Registry service running on the targets, OR PowerShell
+    remoting (WinRM, TCP 5985) enabled - for the OS build and the
+    pending-reboot flags. The remote registry is tried first; when it is
+    disabled the same values are read through Invoke-Command (source
+    "WinRM" in the debug log). The account must be allowed to remote in
+    (local Administrators, or Remote Management Users).
+    If both fail, the pending flag is "Unknown": the server is skipped as
+    "Skipped (reboot state unknown)" (counts as ATTENTION REQUIRED) unless
+    -RebootAll is used, and the build is taken from the ntoskrnl.exe file
+    version instead.
   * Optional: RPC (TCP 135 + dynamic ports, firewall group "Remote Event
     Log Management") for the System event log: exact boot time (event
     6005) and boot/shutdown/update events in the debug log. Without it the
@@ -337,7 +342,8 @@ The build is compared with a baseline for that Windows version:
     Per Windows version it takes the newest DEPLOYED cumulative update in
     SCCM (Preview / Dynamic / .NET skipped), asks SCCM which servers report
     it installed, and reads the real build from 3 of them (-SampleSize)
-    over the remote registry. The build most of them have wins (tie: the
+    over the remote registry, or over PowerShell remoting when the remote
+    registry is disabled. The build most of them have wins (tie: the
     lower one). SCCM itself has no build numbers, that is why it reads
     servers. Extra columns kb,released are written for people; this
     script ignores them.
@@ -552,12 +558,10 @@ Build BEHIND
     Windows version.
 
 Server "Skipped (reboot state unknown)"
-  The remote registry could not be opened ("The network path was not
-  found" while C$ works = the Remote Registry service is stopped or
-  disabled on it). Check and start it from the admin host:
-    sc.exe \\<server> qc RemoteRegistry
-    sc.exe \\<server> config RemoteRegistry start= demand
-    sc.exe \\<server> start RemoteRegistry
+  Neither the remote registry nor PowerShell remoting answered. The
+  winrm_error field in the debug log says why remoting failed. Test it
+  from the admin host with the real name:
+    Invoke-Command -ComputerName <server> -ScriptBlock { hostname }
   Or use -RebootAll for that run.
 
 
@@ -591,6 +595,9 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.4.0  When the Remote Registry service is disabled, the OS build and
+         the pending-reboot flags are read through PowerShell remoting
+         (WinRM). Same for Update-ExpectedBuilds.ps1 1.5.0.
   2.3.1  Fixes from a real dry run: the System event log is read over RPC
          (a live System.evtx can not be opened over C$ - the Event Log
          service keeps it locked). A server whose pending-reboot state can
