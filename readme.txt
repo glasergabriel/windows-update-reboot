@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.6.4
+ Staged-Reboot.ps1  -  version 2.7.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -448,15 +448,19 @@ servers really moved to a new build in this run.
 Every run gets its own folder (RunId = date_time of the start, Mode =
 DRYRUN or LIVE, Csv = name of the waves CSV without .csv), e.g.
 StagedReboot_2026-12-03_171149_DRYRUN_mdev_waves:
+ HTML report shows the result, the counters, what needs attention, one table per wave in run order (build before/after, build check, boot, pending reboot after, F5/SQL notes). Rows that need attention red, verified reboots green. It needs no internet and no scripts.
+ console shows INFO/WARN/ERROR only, with the time (no date) and long broken up: the first part of a message on the main line, the fields on indented lines that fit the window. run.log keeps one per event with date and milliseconds.
 
   C:\Scripts\stage-reboot\StagedReboot_<RunId>_<Mode>_<Csv>\
     LOCAL_ONLY_real_names\          REAL NAMES - keep it on this host
+      Reboot_Summary_Report.html    READABLE REPORT - open it in a browser
       Reboot_Summary_Report.csv     per-server report, real names + alias
       alias_map.csv                 alias -> real name (SRV-01 = ...)
     debug_bundle\                   SANITIZED - no names, no IPs
       run.log                       full log, readable text
       events.jsonl                  same events, one JSON object per line
       summary_report.csv            the report, sanitized
+      summary_report.html           the readable report, sanitized (aliases)
       sanitizer_check.txt           result of the leak check
   C:\Scripts\stage-reboot\StagedReboot_<RunId>_<Mode>_<Csv>_debug_bundle.zip
                                     debug_bundle zipped (only if clean)
@@ -632,6 +636,11 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.7.0  HTML summary report (real names locally, sanitized copy in the
+         debug bundle). Console: time without date, long lines broken up
+         into indented lines that fit the window, stage headers set apart.
+         Unreachable / not verified / error servers are listed under
+         "!!" too.
   2.6.4  Plan view: one server per line under its wave.
   2.6.3  Plan view at start: one numbered line per wave, then its servers
          in aligned columns (alias + name without -DomainSuffix).

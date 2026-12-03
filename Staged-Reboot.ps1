@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.6.4   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.7.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -26,10 +26,12 @@
           run.log                  human-readable log (detail per -LogLevel)
           events.jsonl             the same events, one JSON object per line
           summary_report.csv       per-server report with timings
+          summary_report.html      the same as a readable page (aliases only)
           sanitizer_check.txt      result of the leak check over the files
         LOCAL_ONLY_real_names\     REAL NAMES - keep it on this host
           alias_map.csv            alias -> real name (SRV-01 = ...)
           Reboot_Summary_Report.csv
+          Reboot_Summary_Report.html  readable report page with real names
       <OutputDir>\StagedReboot_<RunId>_<Mode>_<Csv>_debug_bundle.zip
         debug_bundle zipped. Only created when the leak check is clean.
 
@@ -182,7 +184,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.6.4'
+$ScriptVersion = '2.7.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -226,6 +228,8 @@ $EventPath        = Join-Path $BundleDir 'events.jsonl'
 $BundleReportPath = Join-Path $BundleDir 'summary_report.csv'
 $LeakReportPath   = Join-Path $BundleDir 'sanitizer_check.txt'
 $ReportPath       = Join-Path $LocalDir 'Reboot_Summary_Report.csv'
+$HtmlReportPath   = Join-Path $LocalDir 'Reboot_Summary_Report.html'
+$BundleHtmlPath   = Join-Path $BundleDir 'summary_report.html'
 $AliasMapPath     = Join-Path $LocalDir 'alias_map.csv'
 
 foreach ($Dir in @($OutputDir, $RunDir, $LocalDir, $BundleDir)) {
@@ -417,6 +421,50 @@ $FileMinRank    = $LevelRank[$LogLevel]
 $Ctx            = @{ Stage = 'INIT'; Wave = ''; Server = '' }   # where we are - added to every file line
 $LogWriteErrors = 0
 
+# Console view only (the log files keep one line per event): time without the
+# date, the first part of a message on the main line, the remaining " | "
+# fields packed onto indented lines that fit the console window.
+$ConsoleWidth = 120
+try { $ConsoleWidth = [Math]::Min(140, [Math]::Max(60, $Host.UI.RawUI.WindowSize.Width - 1)) } catch {}
+
+function Format-ConsoleLines {
+    param([string]$Text, [string]$Prefix)
+    $Lead   = $Text.Length - $Text.TrimStart().Length
+    $Indent = ' ' * ($Prefix.Length + $Lead + 2)
+    $Parts  = @($Text.TrimStart() -split ' \| ')
+    $Lines  = New-Object System.Collections.Generic.List[string]
+
+    # Main line: the first field (wrapped at spaces if it is too long)
+    $Current = $Prefix + (' ' * $Lead)
+    $Sep     = ''
+    foreach ($Word in ($Parts[0] -split ' ')) {
+        if ($Current.Length + $Sep.Length + $Word.Length -gt $ConsoleWidth -and $Current.Trim()) {
+            $Lines.Add($Current); $Current = $Indent; $Sep = ''
+        }
+        $Current += $Sep + $Word
+        $Sep = ' '
+    }
+    if ($Parts.Count -gt 1) { $Lines.Add($Current); $Current = $Indent }
+
+    # Further fields: as many per indented line as fit, " | " between them
+    for ($n = 1; $n -lt $Parts.Count; $n++) {
+        $Part = $Parts[$n].Trim()
+        $Sep  = if ($Current -eq $Indent) { '' } else { ' | ' }
+        if ($Sep -and ($Current.Length + $Sep.Length + $Part.Length) -gt $ConsoleWidth) {
+            $Lines.Add($Current); $Current = $Indent; $Sep = ''
+        }
+        foreach ($Word in ($Part -split ' ')) {
+            if ($Current.Length + $Sep.Length + $Word.Length -gt $ConsoleWidth -and $Current -ne $Indent) {
+                $Lines.Add($Current); $Current = $Indent; $Sep = ''
+            }
+            $Current += $Sep + $Word
+            $Sep = ' '
+        }
+    }
+    if ($Current.Trim()) { $Lines.Add($Current) }
+    return ,$Lines
+}
+
 function Write-Log {
     param(
         [string]$Message,
@@ -427,11 +475,15 @@ function Write-Log {
     $Now  = Get-Date
     $Rank = $LevelRank[$Level]
     if ($Rank -ge 2) {
-        $Line = "{0} [{1}] {2}" -f $Now.ToString('yyyy-MM-dd HH:mm:ss'), $Level, $Message
-        switch ($Level) {
-            'WARN'  { Write-Host $Line -ForegroundColor Yellow }
-            'ERROR' { Write-Host $Line -ForegroundColor Red }
-            default { Write-Host $Line }
+        # Console: HH:mm:ss, WARN/ERROR tagged and colored, stage headers set apart
+        $Prefix = $Now.ToString('HH:mm:ss') + '  ' + $(switch ($Level) { 'WARN' { 'WARN  ' } 'ERROR' { 'ERROR ' } default { '' } })
+        $Color  = switch ($Level) { 'WARN' { 'Yellow' } 'ERROR' { 'Red' } default { $null } }
+        if ($Message -match '^=== ') {
+            Write-Host ''
+            if (-not $Color) { $Color = 'Cyan' }
+        }
+        foreach ($Line in (Format-ConsoleLines -Text $Message -Prefix $Prefix)) {
+            if ($Color) { Write-Host $Line -ForegroundColor $Color } else { Write-Host $Line }
         }
     }
     if ($Rank -lt $FileMinRank) { return }
@@ -1908,6 +1960,125 @@ function Test-BundleForLeaks {
 }
 
 # ------------------------------------------------------------------------------
+# HTML summary report: one self-contained page (no scripts, no external files)
+# with the result, the counters, the attention items and one table grouped by
+# wave in run order. -Sanitize: no real-name column, every text through
+# Protect-Text (for the debug bundle; the leak check scans it too).
+# ------------------------------------------------------------------------------
+function Write-HtmlReport {
+    param([string]$Path, [object[]]$Rows, $Counts, [string[]]$Attention, [bool]$NeedsAttention, [switch]$Sanitize)
+
+    $Enc = {
+        param($Value)
+        $Text = "$Value"
+        if ($Sanitize) { $Text = Protect-Text $Text }
+        [System.Net.WebUtility]::HtmlEncode($Text)
+    }
+    # "a -> b" when it changed, else just "a"
+    $Change = {
+        param($Before, $After)
+        if ("$Before" -eq "$After" -or -not "$Before" -or "$Before" -eq 'Unknown') { & $Enc $After }
+        else { "$(& $Enc $Before)<br><span class=arrow>&rarr;</span> $(& $Enc $After)" }
+    }
+    $ByServer = @{}
+    foreach ($R in $Rows) { $ByServer[$R.Server] = $R }
+
+    $Sb = New-Object System.Text.StringBuilder
+    $Add = { param([string]$S) [void]$Sb.Append($S) }
+
+    $ResultText  = if ($NeedsAttention) { 'ATTENTION REQUIRED' } else { 'SUCCESS' }
+    $ResultClass = if ($NeedsAttention) { 'bad' } else { 'good' }
+    $ModeText    = if ($DryRun) { 'DRY-RUN (no changes made)' } else { 'LIVE' }
+    & $Add @"
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Staged Reboot $(& $Enc $RunId) - $(& $Enc $RunMode) - $(& $Enc $CsvTag)</title>
+<style>
+ body { font: 14px/1.45 "Segoe UI", Arial, sans-serif; color: #1f2328; background: #f6f8fa; margin: 0; padding: 24px; }
+ h1 { font-size: 22px; margin: 0 0 4px; }
+ .meta { color: #57606a; margin-bottom: 16px; }
+ .banner { padding: 12px 16px; border-radius: 6px; font-weight: 600; font-size: 16px; margin-bottom: 16px; }
+ .banner.good { background: #dafbe1; color: #116329; border: 1px solid #4ac26b; }
+ .banner.bad  { background: #ffebe9; color: #a40e26; border: 1px solid #ff8182; }
+ .mode { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; margin-left: 8px; }
+ .mode.dry { background: #ddf4ff; color: #0969da; } .mode.live { background: #ffebe9; color: #cf222e; }
+ .cards { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+ .card { background: #fff; border: 1px solid #d0d7de; border-radius: 6px; padding: 8px 12px; min-width: 120px; }
+ .card .n { font-size: 20px; font-weight: 600; } .card .l { color: #57606a; font-size: 12px; }
+ .card.warn { border-color: #ff8182; background: #fff5f5; }
+ .attention { background: #fff; border: 1px solid #ff8182; border-radius: 6px; padding: 8px 16px; margin-bottom: 16px; }
+ .attention h2 { font-size: 15px; margin: 4px 0; color: #a40e26; } .attention li { margin: 3px 0; }
+ table { border-collapse: collapse; width: 100%; background: #fff; border: 1px solid #d0d7de; }
+ th { position: sticky; top: 0; background: #eaeef2; text-align: left; padding: 6px 8px; font-size: 12px; border-bottom: 1px solid #d0d7de; }
+ td { padding: 5px 8px; border-bottom: 1px solid #eaeef2; vertical-align: top; }
+ tr.wave td { background: #f0f3f6; font-weight: 600; border-top: 2px solid #d0d7de; }
+ tr.bad td { background: #fff5f5; } tr.good td { background: #f4fdf6; }
+ .ok { color: #116329; font-weight: 600; } .warnt { color: #9a6700; font-weight: 600; } .badt { color: #cf222e; font-weight: 600; }
+ .tag { display: inline-block; padding: 0 6px; border-radius: 8px; background: #fff8c5; color: #7d4e00; font-size: 11px; margin-left: 6px; }
+ .small { color: #57606a; font-size: 12px; } .arrow { color: #57606a; }
+ .notes { max-width: 360px; } .nw { white-space: nowrap; }
+</style></head><body>
+<h1>Staged Reboot report<span class="mode $(if ($DryRun) { 'dry' } else { 'live' })">$(& $Enc $ModeText)</span></h1>
+<div class="meta">Run $(& $Enc $RunId) &middot; waves file $(& $Enc $CsvTag).csv &middot; script $(& $Enc $ScriptVersion) &middot; run time $(& $Enc ('{0:hh\:mm\:ss}' -f $RunWatch.Elapsed))</div>
+<div class="banner $ResultClass">RESULT: $ResultText</div>
+<div class="cards">
+"@
+    foreach ($C in $Counts.GetEnumerator()) {
+        $Warn = ($C.Value.Warn -and [int]$C.Value.N -gt 0)
+        & $Add "<div class=`"card$(if ($Warn) { ' warn' })`"><div class=n>$(& $Enc $C.Value.N)</div><div class=l>$(& $Enc $C.Key)</div></div>`n"
+    }
+    & $Add "</div>`n"
+
+    if (@($Attention).Count -gt 0) {
+        & $Add "<div class=attention><h2>Needs attention</h2><ul>`n"
+        foreach ($A in $Attention) { & $Add "<li>$(& $Enc $A)</li>`n" }
+        & $Add "</ul></div>`n"
+    }
+
+    $Cols = @('Alias') + $(if (-not $Sanitize) { @('Server') } else { @() }) + @('Status', 'Action', 'Build', 'OS', 'Build check', 'Last boot', 'Pending reboot after', 'Notes')
+    & $Add "<table><thead><tr>$(($Cols | ForEach-Object { "<th>$_</th>" }) -join '')</tr></thead><tbody>`n"
+    $WaveNo = 0
+    foreach ($W in $SortedWaves) {
+        $WaveNo++
+        $Members = @($WaveGroups[$W] | Where-Object { $ByServer.ContainsKey($_) })
+        $Tag = ''
+        if ($W -like $SqlWaveTag) { $Tag += '<span class=tag>SQL AG</span>' }
+        if ($W -like $F5WaveTag)  { $Tag += '<span class=tag>F5 drain</span>' }
+        & $Add "<tr class=wave><td colspan=$($Cols.Count)>$WaveNo. $(& $Enc $W) <span class=small>($($Members.Count) server$(if ($Members.Count -ne 1) { 's' }))</span>$Tag</td></tr>`n"
+        foreach ($Server in $Members) {
+            $R   = $ByServer[$Server]
+            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in @('Error', 'Skipped (reboot state unknown)', 'Not reached')) -or
+                   $R.BuildAttention -or $R.SqlAttention -or ($R.F5State -eq 'DRAINED')
+            $RowClass = if ($Bad) { 'bad' } elseif ($R.Status -eq 'Rebooted') { 'good' } else { '' }
+            $CheckClass = if ($R.BuildCheck -eq 'OK') { 'ok' } elseif ($R.BuildAttention) { 'badt' } else { 'warnt' }
+            $Check = "<span class=$CheckClass>$(& $Enc $R.BuildCheck)</span>"
+            if ($R.ExpectedBuild -and $R.BuildCheck -ne 'OK') { $Check += "<br><span class=small>expected $(& $Enc $R.ExpectedBuild)</span>" }
+            $Pending = & $Enc $R.StillNeedsReboot
+            if ($R.PendingReasonsAfter) { $Pending += "<br><span class=small>$(& $Enc $R.PendingReasonsAfter)</span>" }
+            $Notes = @()
+            if ($R.F5State)          { $Notes += "F5: $($R.F5State)" }
+            if ($R.ClusterNodeState) { $Notes += "Cluster node: $($R.ClusterNodeState)" }
+            if ($R.SqlAfter)         { $Notes += "SQL: $($R.SqlAfter)" }
+            if ($R.Error)            { $Notes += "Error: $($R.Error)" }
+            $StatusClass = if ($R.Status -eq 'Rebooted') { 'ok' } elseif ($R.Status -in @('Unreachable', 'NOT REBOOTED')) { 'badt' } else { '' }
+            $Cells = @("<b class=nw>$(& $Enc $R.Alias)</b>")
+            if (-not $Sanitize) { $Cells += "<span class=nw>$(& $Enc $R.Server)</span>" }
+            $Cells += "<span class=`"$StatusClass`">$(& $Enc $R.Status)</span>"
+            $Cells += (& $Enc $R.Action)
+            $Cells += "<span class=nw>$(& $Change $R.VersionBefore $R.VersionAfter)</span>"
+            $Cells += "<span class=small>$(& $Enc $R.OsName)</span>"
+            $Cells += $Check
+            $Cells += "<span class=nw>$(& $Change $R.LastBootBefore $R.LastBootAfter)</span>"
+            $Cells += $Pending
+            $Cells += "<div class=notes>$((($Notes | ForEach-Object { & $Enc $_ }) -join '<br>'))</div>"
+            & $Add "<tr class=`"$RowClass`">$(($Cells | ForEach-Object { "<td>$_</td>" }) -join '')</tr>`n"
+        }
+    }
+    & $Add "</tbody></table>`n<p class=small>Written $(& $Enc (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')).$(if ($Sanitize) { ' Sanitized copy: servers are shown by alias only.' })</p>`n</body></html>`n"
+    [System.IO.File]::WriteAllText($Path, $Sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# ------------------------------------------------------------------------------
 # Always runs at the end (also after an abort, a fatal error or Ctrl+C)
 # ------------------------------------------------------------------------------
 function Complete-Run {
@@ -2168,7 +2339,8 @@ try {
     }
     $Rule = '  ' + ('-' * 60)
     Write-Host ""
-    Write-Host "  PLAN  $($State.Count) servers in $($SortedWaves.Count) waves, in this order$(if ($DomainSuffix) { "  (names without $DomainSuffix)" })"
+    $Shortened = $DomainSuffix -and @($State.Keys | Where-Object { $_.EndsWith($DomainSuffix, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+    Write-Host "  PLAN  $($State.Count) servers in $($SortedWaves.Count) waves, in this order$(if ($Shortened) { "  (names without $DomainSuffix)" })"
     Write-Host $Rule
     $WaveNo = 0
     foreach ($W in $SortedWaves) {
@@ -2475,21 +2647,51 @@ try {
     Write-Log "  SQL nodes needing attention    : $($SqlProblems.Count)"
     Write-Log "  Latest build installed (OK)    : $BuildOk  (baseline: $(if ($ExpectedBuilds.Count -gt 0) { 'expected builds file' } else { 'newest build in this run' }))"
     Write-Log "  Build BEHIND / not verified    : $($BuildProblems.Count)"
+    # Attention items: console/log ("!!" lines) and the HTML report
+    $Attention = New-Object System.Collections.Generic.List[string]
     foreach ($S in $BuildProblems) {
-        Write-Log "  !! Build $($S.Server): $($S.VersionAfter) [$($S.OsName)] $($S.BuildCheck)$(if ($S.ExpectedBuild) { ", expected $($S.ExpectedBuild)" })" 'ERROR'
+        $Attention.Add("Build $($S.Server): $($S.VersionAfter) [$($S.OsName)] $($S.BuildCheck)$(if ($S.ExpectedBuild) { ", expected $($S.ExpectedBuild)" })")
     }
     if ($SkipUnknown.Count -gt 0) {
-        Write-Log "  !! Pending reboot not readable (Remote Registry, WinRM and WMI failed), not rebooted: $(($SkipUnknown | ForEach-Object { $_.Server }) -join ', ')" 'ERROR'
+        $Attention.Add("Pending reboot not readable (Remote Registry, WinRM and WMI failed), not rebooted: $(($SkipUnknown | ForEach-Object { $_.Server }) -join ', ')")
     }
     if ($StillDrained.Count -gt 0) {
-        Write-Log "  !! Restore health file manually on: $(($StillDrained | ForEach-Object { $_.Server }) -join ', ')" 'ERROR'
+        $Attention.Add("Restore health file manually on: $(($StillDrained | ForEach-Object { $_.Server }) -join ', ')")
     }
     foreach ($S in $SqlProblems) {
-        Write-Log "  !! SQL $($S.Server): cluster node $($S.ClusterNodeState) | $($S.SqlAfter)" 'ERROR'
+        $Attention.Add("SQL $($S.Server): cluster node $($S.ClusterNodeState) | $($S.SqlAfter)")
     }
-    if ($AbortReason) { Write-Log "  !! Run aborted: $AbortReason" 'ERROR' }
+    foreach ($S in @($Summary | Where-Object { $_.Status -in @('Unreachable', 'NOT REBOOTED') -or $_.Action -eq 'Error' })) {
+        $Attention.Add("$($S.Server): $($S.Status), action $($S.Action)$(if ($S.Error) { " - $($S.Error)" })")
+    }
+    if ($AbortReason) { $Attention.Add("Run aborted: $AbortReason") }
+    foreach ($A in $Attention) { Write-Log "  !! $A" 'ERROR' }
+
+    # HTML report: real names locally, sanitized copy in the debug bundle
+    $Counts = [ordered]@{
+        'Servers'                    = @{ N = $Total }
+        'Rebooted (verified)'        = @{ N = $Rebooted }
+        'Reboot NOT verified'        = @{ N = $NotRebooted; Warn = $true }
+        'Unreachable'                = @{ N = $Unreachable; Warn = $true }
+        'Skipped - no reboot needed' = @{ N = $Skipped }
+        'Skipped - state unknown'    = @{ N = $SkipUnknown.Count; Warn = $true }
+        'Errors'                     = @{ N = $Errors; Warn = $true }
+        'Still pending reboot'       = @{ N = $StillPending }
+        'Build OK'                   = @{ N = $BuildOk }
+        'Build needs attention'      = @{ N = $BuildProblems.Count; Warn = $true }
+        'SQL needs attention'        = @{ N = $SqlProblems.Count; Warn = $true }
+        'F5 still drained'           = @{ N = $StillDrained.Count; Warn = $true }
+    }
+    foreach ($Html in @(@{ Path = $HtmlReportPath; Sanitize = $false }, @{ Path = $BundleHtmlPath; Sanitize = $true })) {
+        try {
+            Write-HtmlReport -Path $Html.Path -Rows $Summary -Counts $Counts -Attention $Attention -NeedsAttention ([bool]$NeedsAttention) -Sanitize:$Html.Sanitize
+        } catch {
+            Write-LogError "HTML report $($Html.Path) could not be written: $($_.Exception.Message)" $_ 'WARN' 'report.html.error'
+        }
+    }
     Write-Log "------------------------------------------------------------------"
     Write-Log "  RESULT: $(if ($NeedsAttention) { 'ATTENTION REQUIRED' } else { 'SUCCESS' })" $(if ($NeedsAttention) { 'ERROR' } else { 'INFO' })
+    Write-Log "  HTML report (real names): $HtmlReportPath"
     Write-Log "  CSV report (real names) : $ReportPath"
     Write-Log "  Debug log (sanitized)   : $LogPath"
     Write-Log "=================================================================="
