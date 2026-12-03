@@ -28,7 +28,21 @@ not fall back to NTLM unless the target is in the client's TrustedHosts.
   [ ] Confirm Kerberos is the problem (error 0x7 = principal unknown):
         klist get WSMAN/SERVER.FQDN
   [ ] Check -DomainSuffix is the servers' real AD DNS domain (not an alias)
-  [ ] Pick a fix (the trust stays as it is - no forest trust):
+  DECIDED: run the mdev waves from the admin host "pdp" in the mdev domain
+  (option b). Set it up:
+  [ ] Copy to C:\Scripts\stage-reboot on pdp: Staged-Reboot.ps1,
+      readme.txt, mdev_waves.csv, expected_builds.csv (copy the file
+      written on the SCCM server; it is the same for both domains)
+  [ ] Install-WindowsFeature RSAT-Clustering-PowerShell   (on pdp, task 4)
+  [ ] From pdp, test once with a real mdev server name:
+        Test-WSMan SERVER.FQDN -Authentication Kerberos
+        Invoke-Command -ComputerName SERVER.FQDN -ScriptBlock { hostname }
+  [ ] Dry run from pdp with -DomainSuffix set to the mdev DNS domain and
+      -LogLevel Debug; expect build_source WinRM or Registry on every
+      server and no "reboot state unknown"
+  [ ] SQL port test (task 3) from pdp, not from the msite admin host
+
+  Other options that were considered (trust stays as it is - no forest trust):
       a) Admin host only: allow NTLM for mdev in WinRM TrustedHosts
          (trade-off: the server is not mutually authenticated):
            Get-Item WSMan:\localhost\Client\TrustedHosts
@@ -75,6 +89,7 @@ pipes and got "Access is denied".
 4. Failover Clustering module on the admin host                [HIGH before LIVE]
 ------------------------------------------------------------------------------
 Missing - a LIVE run with SQL_AG waves refuses to start without it.
+Needed on EVERY admin host that runs SQL_AG waves (msite host and pdp).
 
   [ ] Install-WindowsFeature RSAT-Clustering-PowerShell
 
