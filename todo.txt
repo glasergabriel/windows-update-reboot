@@ -74,11 +74,16 @@ server apart: now it shows "NO BASELINE (build 26100 client ...)".
 (The old servicing-package task is dropped: WMI reads the real build,
 and the ntoskrnl value 26100.9974 of this machine was right after all.)
 
-  [ ] Is this machine meant to be in the reboot waves? If not: remove it
-      from mdev_waves.csv
-  [ ] If yes: add a client line to expected_builds.csv with this month's
-      Windows 11 24H2 build (Update-ExpectedBuilds 1.6.0 keeps it):
-        Windows 11 24H2,26100.xxxx
+  DECIDED: it does not belong in the waves - remove it from mdev_waves.csv.
+  [ ] On the admin host (looks up the real name in that run's alias map,
+      keeps mdev_waves.csv.bak, removes exactly one line):
+        $Run  = 'C:\Scripts\stage-reboot\StagedReboot_2026-12-03_173841_DRYRUN_mdev_waves'
+        $Real = ((Import-Csv "$Run\LOCAL_ONLY_real_names\alias_map.csv" | Where-Object Alias -eq 'SRV-15').RealName -split '\.')[0]
+        $Csv  = 'C:\Scripts\stage-reboot\mdev_waves.csv'
+        $All  = Get-Content $Csv
+        $Keep = $All | Where-Object { $_ -notmatch "^\s*""?$([regex]::Escape($Real))(\.[^,]*)?""?\s*," }
+        if ($Real -and ($All.Count - $Keep.Count) -eq 1) { Copy-Item $Csv "$Csv.bak"; Set-Content $Csv $Keep -Encoding Ascii; "Removed $Real" } else { "Not changed: $($All.Count - $Keep.Count) matching lines for '$Real'" }
+  [ ] Next dry run: 35 servers, and no Windows 11 / NO BASELINE line
 
 ------------------------------------------------------------------------------
 3. SQL AG nodes not reachable (mdev SRV-02, SRV-06)            [HIGH before LIVE]
