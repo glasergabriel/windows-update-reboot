@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.6.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.6.1   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -19,8 +19,9 @@
                           node, reboot, resume the node, wait until every AG
                           is HEALTHY again before the next node.
 
-    Output of every run (<RunId> = yyyy-MM-dd_HHmmss):
-      <OutputDir>\StagedReboot_<RunId>\
+    Output of every run (<RunId> = yyyy-MM-dd_HHmmss, <Mode> = DRYRUN or LIVE,
+    <Csv> = CSV file name without .csv):
+      <OutputDir>\StagedReboot_<RunId>_<Mode>_<Csv>\
         debug_bundle\              SANITIZED - safe to take off the network
           run.log                  human-readable log (detail per -LogLevel)
           events.jsonl             the same events, one JSON object per line
@@ -29,7 +30,7 @@
         LOCAL_ONLY_real_names\     REAL NAMES - keep it on this host
           alias_map.csv            alias -> real name (SRV-01 = ...)
           Reboot_Summary_Report.csv
-      <OutputDir>\StagedReboot_<RunId>_debug_bundle.zip
+      <OutputDir>\StagedReboot_<RunId>_<Mode>_<Csv>_debug_bundle.zip
         debug_bundle zipped. Only created when the leak check is clean.
 
     Sanitizing: in the bundle every server, host, cluster node, cluster,
@@ -181,7 +182,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.6.0'
+$ScriptVersion = '2.6.1'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -208,11 +209,17 @@ $ExitCode                  = 0
 $RunStart  = Get-Date
 $RunWatch  = [System.Diagnostics.Stopwatch]::StartNew()
 $RunId     = $RunStart.ToString('yyyy-MM-dd_HHmmss')
+# Folder name also says the mode and which CSV ran, e.g.
+# StagedReboot_2026-12-03_171149_DRYRUN_mdev_waves (time first, so folders sort by date)
+$RunMode   = if ($Live) { 'LIVE' } else { 'DRYRUN' }
+$CsvTag    = ([IO.Path]::GetFileNameWithoutExtension($CsvPath) -replace '[^A-Za-z0-9_.-]', '_')
+if ($CsvTag.Length -gt 40) { $CsvTag = $CsvTag.Substring(0, 40) }
+$RunName   = "StagedReboot_${RunId}_${RunMode}_$CsvTag"
 $OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
-$RunDir    = Join-Path $OutputDir "StagedReboot_$RunId"
+$RunDir    = Join-Path $OutputDir $RunName
 $LocalDir  = Join-Path $RunDir 'LOCAL_ONLY_real_names'
 $BundleDir = Join-Path $RunDir 'debug_bundle'
-$BundleZip = Join-Path $OutputDir "StagedReboot_${RunId}_debug_bundle.zip"
+$BundleZip = Join-Path $OutputDir "${RunName}_debug_bundle.zip"
 
 $LogPath          = Join-Path $BundleDir 'run.log'
 $EventPath        = Join-Path $BundleDir 'events.jsonl'

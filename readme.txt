@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.6.0
+ Staged-Reboot.ps1  -  version 2.6.1
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -436,9 +436,11 @@ servers really moved to a new build in this run.
 ------------------------------------------------------------------------------
 9. OUTPUT: REPORTS, LOGS, DEBUG BUNDLE
 ------------------------------------------------------------------------------
-Every run gets its own folder (RunId = date_time of the start):
+Every run gets its own folder (RunId = date_time of the start, Mode =
+DRYRUN or LIVE, Csv = name of the waves CSV without .csv), e.g.
+StagedReboot_2026-12-03_171149_DRYRUN_mdev_waves:
 
-  C:\Scripts\stage-reboot\StagedReboot_<RunId>\
+  C:\Scripts\stage-reboot\StagedReboot_<RunId>_<Mode>_<Csv>\
     LOCAL_ONLY_real_names\          REAL NAMES - keep it on this host
       Reboot_Summary_Report.csv     per-server report, real names + alias
       alias_map.csv                 alias -> real name (SRV-01 = ...)
@@ -447,7 +449,7 @@ Every run gets its own folder (RunId = date_time of the start):
       events.jsonl                  same events, one JSON object per line
       summary_report.csv            the report, sanitized
       sanitizer_check.txt           result of the leak check
-  C:\Scripts\stage-reboot\StagedReboot_<RunId>_debug_bundle.zip
+  C:\Scripts\stage-reboot\StagedReboot_<RunId>_<Mode>_<Csv>_debug_bundle.zip
                                     debug_bundle zipped (only if clean)
 
 What to bring back for analysis: the _debug_bundle.zip. Nothing else.
@@ -621,6 +623,8 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.6.1  Run folder and bundle zip names also show the mode (DRYRUN /
+         LIVE) and the waves CSV name.
   2.6.0  Third way to read the OS build and pending-reboot flags: WMI
          over DCOM, used when Remote Registry is off and WinRM fails (e.g.
          Kerberos fails over an external trust and Group Policy locks
