@@ -343,6 +343,8 @@ The build is compared with a baseline for that Windows version:
     reachable (file unchanged), 3 written but a version is missing.
     The first lines show how many cumulative updates SCCM has and how many
     are deployed; if no title matches, the newest titles are printed.
+    When the update title ends with the build, e.g. (26100.33822), that
+    build is used directly and no server is read.
     -IncludeNotDeployed: also use updates with no SCCM deployment (newest
     non-expired per version), e.g. when they are installed another way.
     Needs: read access to the SCCM SMS Provider (WMI) and the same remote
@@ -579,7 +581,8 @@ Server always "Skipped (no reboot required)" with NeedsReboot Unknown
          -ExpectedBuildsPath is left out; WARN when the file is older than
          35 days.
   2.2.1  New companion script Update-ExpectedBuilds.ps1 (1.0.0): writes
-         expected_builds.csv from SCCM. 1.1.0: diagnostics, -IncludeNotDeployed. Default folder C:\Scripts\stage-reboot.
+         expected_builds.csv from SCCM. 1.1.0: diagnostics, -IncludeNotDeployed.
+         1.2.0: build taken from the update title when the title has it. Default folder C:\Scripts\stage-reboot.
          Cleanup: while waiting for a reboot only the boot time is checked
          (no registry reads against a server that is still starting); one
          remote registry connection per status check; ntoskrnl.exe read

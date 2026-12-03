@@ -13,6 +13,8 @@
          Staged-Reboot.ps1 reads it after a reboot.
       4. Writes the most common build per version to -OutputPath.
 
+    Newer catalog titles end with the build, e.g. (26100.33822); then that
+    build is used and no server is read. Otherwise step 3 runs:
     SCCM does not store the build number of an update, so step 3 is how the
     KB number is turned into a build number without internet access.
 
@@ -68,7 +70,7 @@
     Also shows which reference servers were read.
 
 .NOTES
-    Version 1.1.0. Windows PowerShell 5.1.
+    Version 1.2.0. Windows PowerShell 5.1.
     Needs: read access to the SCCM SMS Provider (WMI/DCOM to SiteServer),
     and the same remote registry access (TCP 445) to servers that
     Staged-Reboot.ps1 needs. Run it as the same admin account.
@@ -213,6 +215,15 @@ foreach ($O in $OsMap) {
     $Kb     = "KB$($Cu.ArticleID)"
     $Posted = ([Management.ManagementDateTimeConverter]::ToDateTime($Cu.DatePosted)).ToString('yyyy-MM-dd')
     Write-Verbose "  $($O.Os): $($Cu.LocalizedDisplayName)"
+
+    # Newer catalog titles end with the build, e.g. "... (KB5131080) (26100.33822)".
+    # When it is there and belongs to this version, use it - no server reads needed.
+    if ($Cu.LocalizedDisplayName -match '\((\d{4,6})\.(\d+)\)\s*$' -and [int]$Matches[1] -eq $O.Build) {
+        $Ubr = [int]$Matches[2]
+        Write-Host ("  {0}: {1} ({2}) -> 10.0.{3}.{4}  (build from the update title)" -f $O.Os, $Kb, $Posted, $O.Build, $Ubr) -ForegroundColor Green
+        $Rows += [PSCustomObject]@{ os = $O.Os; build = "$($O.Build).$Ubr"; kb = $Kb; released = $Posted }
+        continue
+    }
 
     # Computers that report this update as installed (Status 3).
     try {
