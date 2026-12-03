@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.4.0
+ Staged-Reboot.ps1  -  version 2.4.1
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -372,9 +372,18 @@ Results (report column BuildCheck)
   OK                         build is the expected one or newer
   BEHIND                     build is older than expected
   BEHIND - reboot pending    older, but the server was not rebooted and
-                             still has a pending reboot (dry run, skipped
-                             by an abort): the new build only appears after
-                             the reboot. Not counted as a problem.
+                             an update is waiting for the reboot (CBS
+                             RebootPending, WU RebootRequired or a WinSxS
+                             marker; dry run, skipped by an abort): the new
+                             build only appears after the reboot. Not
+                             counted as a problem.
+  BEHIND - update not installed (no Windows Update reboot flag)
+                             older, not rebooted, and no update is waiting
+                             for a reboot. PendingFileRenameOperations alone
+                             does not count - antivirus, agents and
+                             installers set it too. A reboot would not bring
+                             this server to the expected build: install the
+                             update first. Counted as a problem.
   NO BASELINE (...)          Windows version not in the expected builds file
   Unknown (build not readable)
   Unknown (unreachable)      already counted as Unreachable
@@ -595,6 +604,10 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.4.1  "BEHIND - reboot pending" only when an update is really waiting
+         for the reboot (CBS RebootPending / WU RebootRequired / WinSxS
+         marker). PendingFileRenameOperations alone is now "BEHIND -
+         update not installed" and counts as ATTENTION REQUIRED.
   2.4.0  When the Remote Registry service is disabled, the OS build and
          the pending-reboot flags are read through PowerShell remoting
          (WinRM). Same for Update-ExpectedBuilds.ps1 1.5.0.

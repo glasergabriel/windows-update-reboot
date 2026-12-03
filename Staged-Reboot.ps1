@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.4.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.4.1   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -180,7 +180,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.4.0'
+$ScriptVersion = '2.4.1'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -2246,11 +2246,15 @@ try {
                     elseif ($null -eq $Base)        { "NO BASELINE (build $($P.OsBuild) not in the expected builds file)" }
                     elseif ($P.OsUbr -ge $Base.Ubr) { 'OK' }
                     else                            { 'BEHIND' }
-        # Not rebooted yet and a reboot is still pending: the new build only shows after the reboot
-        # (a missing baseline or unreadable build is never explained by that)
-        $Explained = ($Check -eq 'BEHIND') -and -not $St.RebootIssued -and $P.NeedsReboot -eq $true
+        # Not rebooted yet and an UPDATE is waiting for the reboot: the new build only shows after it
+        # (a missing baseline or unreadable build is never explained by that).
+        # PendingFileRenameOperations alone does not count: antivirus, agents and installers set it
+        # too, so it says nothing about a cumulative update being installed.
+        $UpdatePending = ($null -ne $P) -and $P.NeedsReboot -eq $true -and "$($P.PendingReasons)" -match 'RebootPending|RebootRequired|WinSxS'
+        $Explained = ($Check -eq 'BEHIND') -and -not $St.RebootIssued -and $UpdatePending
         $Row.BuildAttention = ($null -ne $P) -and ($Check -ne 'OK') -and -not $Explained
         if ($Explained) { $Check += ' - reboot pending' }
+        elseif ($Check -eq 'BEHIND' -and -not $St.RebootIssued) { $Check += ' - update not installed (no Windows Update reboot flag)' }
         $Row.BuildCheck     = $Check
         $Row.ExpectedBuild  = $Expected
 
