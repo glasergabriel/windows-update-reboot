@@ -50,6 +50,11 @@
 .PARAMETER NoWrite
     Show the result only, do not change the file.
 
+.PARAMETER IncludeNotDeployed
+    Also use cumulative updates that have no SCCM deployment (newest
+    non-expired one per version). Still needs servers that SCCM reports as
+    having it installed.
+
 .EXAMPLE
     .\Update-ExpectedBuilds.ps1 -SiteServer sccm01 -NoWrite
     Shows what would be written.
@@ -63,7 +68,7 @@
     Also shows which reference servers were read.
 
 .NOTES
-    Version 1.0.0. Windows PowerShell 5.1.
+    Version 1.1.0. Windows PowerShell 5.1.
     Needs: read access to the SCCM SMS Provider (WMI/DCOM to SiteServer),
     and the same remote registry access (TCP 445) to servers that
     Staged-Reboot.ps1 needs. Run it as the same admin account.
@@ -85,7 +90,9 @@ param(
     [ValidateRange(1, 200)]
     [int]$MaxCandidates = 20,
 
-    [switch]$NoWrite
+    [switch]$NoWrite,
+
+    [switch]$IncludeNotDeployed
 )
 
 $ErrorActionPreference = 'Continue'
@@ -165,8 +172,9 @@ try {
         $SiteCode = $Loc.SiteCode
     }
     $Ns = "root\sms\site_$SiteCode"
-    Write-Host "SCCM site $SiteCode - reading deployed cumulative updates..."
-    $Updates = @(Invoke-Wql $Ns "SELECT CI_ID, ArticleID, LocalizedDisplayName, DatePosted FROM SMS_SoftwareUpdate WHERE IsDeployed = 1 AND IsExpired = 0 AND LocalizedDisplayName LIKE '%Cumulative Update%'")
+    Write-Host "SCCM site $SiteCode - reading cumulative updates..."
+    # All CUs, deployed or not, so the output can say WHY a version has no build.
+    $AllCu = @(Invoke-Wql $Ns "SELECT CI_ID, ArticleID, LocalizedDisplayName, DatePosted, IsDeployed, IsExpired FROM SMS_SoftwareUpdate WHERE LocalizedDisplayName LIKE '%Cumulative Update%'")
 } catch {
     Write-Host "ERROR: SCCM query failed: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host "Nothing was changed."
@@ -176,13 +184,30 @@ try {
 # ---------------------------------------------------------------------------
 # 2. Per Windows version: newest deployed CU -> compliant servers -> real build
 # ---------------------------------------------------------------------------
+$ServerCu = @($AllCu | Where-Object { (Get-TitleBuild $_.LocalizedDisplayName) -gt 0 })
+Write-Host ("  SCCM has {0} 'Cumulative Update' titles; {1} are Windows Server 2016-2025 ({2} deployed, not expired)." -f
+    $AllCu.Count, $ServerCu.Count, @($ServerCu | Where-Object { $_.IsDeployed -and -not $_.IsExpired }).Count)
+if ($ServerCu.Count -eq 0 -and $AllCu.Count -gt 0) {
+    # Title format not recognised - show some titles so the pattern can be fixed.
+    Write-Host "  No title matched a Windows Server version. Newest 'Cumulative Update' titles in SCCM:" -ForegroundColor Yellow
+    $AllCu | Sort-Object { $_.DatePosted } -Descending | Select-Object -First 10 |
+        ForEach-Object { Write-Host "    $($_.LocalizedDisplayName)" }
+}
+
 $Rows    = @()
 $Missing = @()
 foreach ($O in $OsMap) {
-    $Cu = $Updates | Where-Object { (Get-TitleBuild $_.LocalizedDisplayName) -eq $O.Build } |
-        Sort-Object { $_.DatePosted } -Descending | Select-Object -First 1   # WMI datetime strings sort correctly as text
+    # WMI datetime strings sort correctly as text.
+    $ForOs = @($ServerCu | Where-Object { (Get-TitleBuild $_.LocalizedDisplayName) -eq $O.Build -and -not $_.IsExpired } |
+        Sort-Object { $_.DatePosted } -Descending)
+    $Cu = if ($IncludeNotDeployed) { $ForOs | Select-Object -First 1 } else { $ForOs | Where-Object { $_.IsDeployed } | Select-Object -First 1 }
     if (-not $Cu) {
-        Write-Host "  $($O.Os): no deployed cumulative update in SCCM - not in the file"
+        if ($ForOs.Count -eq 0) {
+            Write-Host "  $($O.Os): no cumulative update for this version in SCCM - not in the file"
+        } else {
+            Write-Host ("  {0}: {1} cumulative updates in SCCM but none DEPLOYED (newest: KB{2}) - not in the file. Use -IncludeNotDeployed if you deploy them another way." -f
+                $O.Os, $ForOs.Count, $ForOs[0].ArticleID) -ForegroundColor Yellow
+        }
         continue
     }
     $Kb     = "KB$($Cu.ArticleID)"
