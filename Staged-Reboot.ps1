@@ -176,7 +176,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.3.0'
+$ScriptVersion = '2.3.1'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -460,7 +460,7 @@ function Get-InnermostMessage {
     $E = $Exception
     while ($null -ne $E -and $null -ne $E.InnerException) { $E = $E.InnerException }
     if ($null -eq $E) { return '' }
-    return $E.Message
+    return "$($E.Message)".Trim()   # Win32 messages end with CR LF
 }
 
 # Everything worth knowing about an error: PowerShell position + stack,
@@ -599,39 +599,72 @@ function Get-DnsSummary {
 }
 
 # ------------------------------------------------------------------------------
-# Boot time: newest Event 6005 (Event Log service started) read straight from
-# System.evtx over the admin share. Fallback: pagefile.sys LastWriteTime.
+# Remote System event log, read through the target's Event Log service over
+# RPC (TCP 135 + dynamic ports, firewall group "Remote Event Log Management").
+# A live System.evtx can NOT be read as a file over C$: the Event Log service
+# keeps it open, so every open fails with "being used by another process".
+# After a failure the server's event log is not tried again for 5 minutes:
+# a blocked RPC call can hang for 20+ s and status checks run every few seconds.
+# Returns Session + Reader (close with Close-RemoteSystemLog). Throws on failure.
+# ------------------------------------------------------------------------------
+$EventLogFailures = @{}
+
+function Open-RemoteSystemLog {
+    param([string]$ComputerName, [string]$XPath)
+    $Failure = $EventLogFailures[$ComputerName]
+    if ($null -ne $Failure -and ((Get-Date) - $Failure.At).TotalMinutes -lt 5) { throw $Failure.Reason }
+
+    $Session = $null
+    try {
+        $null    = Test-TcpPort -ComputerName $ComputerName -Port 135 -TimeoutMs 1500
+        $Session = New-Object System.Diagnostics.Eventing.Reader.EventLogSession($ComputerName)
+        $Query   = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery(
+            'System', [System.Diagnostics.Eventing.Reader.PathType]::LogName, $XPath)
+        $Query.Session          = $Session
+        $Query.ReverseDirection = $true
+        $Reader  = New-Object System.Diagnostics.Eventing.Reader.EventLogReader($Query)
+        $EventLogFailures.Remove($ComputerName)
+        return [PSCustomObject]@{ Session = $Session; Reader = $Reader }
+    } catch {
+        if ($null -ne $Session) { $Session.Dispose() }
+        $Reason = "event log not reachable over RPC: $(Get-InnermostMessage $_.Exception)"
+        $EventLogFailures[$ComputerName] = [PSCustomObject]@{ At = Get-Date; Reason = $Reason }
+        throw $Reason
+    }
+}
+
+function Close-RemoteSystemLog {
+    param($Log)
+    if ($null -eq $Log) { return }
+    if ($null -ne $Log.Reader)  { $Log.Reader.Dispose() }
+    if ($null -ne $Log.Session) { $Log.Session.Dispose() }
+}
+
+# ------------------------------------------------------------------------------
+# Boot time: newest Event 6005 (Event Log service started) from the remote
+# System log. Fallback: pagefile.sys LastWriteTime over the admin share.
 # Returns Time ([datetime] or $null), Source, Detail (why a source failed).
 # ------------------------------------------------------------------------------
 function Get-RemoteBootTime {
     param([string]$ComputerName)
 
-    $Detail   = New-Object System.Collections.Generic.List[string]
-    $EvtxPath = "\\$ComputerName\C$\Windows\System32\winevt\Logs\System.evtx"
-    if (Test-Path -LiteralPath $EvtxPath) {
-        $Reader = $null
-        $Record = $null
-        try {
-            $Query = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery(
-                $EvtxPath, [System.Diagnostics.Eventing.Reader.PathType]::FilePath, "*[System[EventID=6005]]")
-            $Query.ReverseDirection = $true
-            $Reader = New-Object System.Diagnostics.Eventing.Reader.EventLogReader($Query)
-            $Record = $Reader.ReadEvent()
-            if ($null -ne $Record -and $null -ne $Record.TimeCreated) {
-                return [PSCustomObject]@{ Time = [datetime]$Record.TimeCreated; Source = 'Event6005'; Detail = '' }
-            }
-            $Detail.Add('System.evtx: no event 6005 found')
-        } catch {
-            $Detail.Add("System.evtx read failed: $(Get-InnermostMessage $_.Exception)")
-        } finally {
-            if ($null -ne $Record) { $Record.Dispose() }
-            if ($null -ne $Reader) { $Reader.Dispose() }
+    $Detail = New-Object System.Collections.Generic.List[string]
+    $Log    = $null
+    $Record = $null
+    try {
+        $Log    = Open-RemoteSystemLog -ComputerName $ComputerName -XPath '*[System[EventID=6005]]'
+        $Record = $Log.Reader.ReadEvent()
+        if ($null -ne $Record -and $null -ne $Record.TimeCreated) {
+            return [PSCustomObject]@{ Time = [datetime]$Record.TimeCreated; Source = 'Event6005'; Detail = '' }
         }
-    } else {
-        $Detail.Add('System.evtx not reachable over the admin share')
+        $Detail.Add('System log: no event 6005 found')
+    } catch {
+        $Detail.Add("System log: $(Get-InnermostMessage $_.Exception)")
+    } finally {
+        if ($null -ne $Record) { $Record.Dispose() }
+        Close-RemoteSystemLog $Log
     }
 
-    # NOTE: System.evtx CreationTime is NOT used - it is the log creation date, not the boot time.
     # pagefile.sys is locked: Test-Path / Get-Item report it as missing, but a
     # directory listing (Get-ChildItem -Filter) still returns its timestamps.
     try {
@@ -649,28 +682,24 @@ function Get-RemoteBootTime {
 }
 
 # ------------------------------------------------------------------------------
-# Boot / shutdown / update events from System.evtx (for the debug log)
+# Boot / shutdown / update events from the remote System log (for the debug log)
 #   41 Kernel-Power unexpected | 109 shutdown transition | 1074/1076 who and why
 #   6005/6006 event log start/stop | 6008 unexpected shutdown | 6009 OS info
 #   6013 uptime | 12/13 Kernel-General OS start/stop | 19/20/43 Windows Update
-# Throws if System.evtx cannot be read.
+# Throws if the System log cannot be read.
 # ------------------------------------------------------------------------------
 function Get-RemoteRebootEvents {
     param([string]$ComputerName, [datetime]$Since, [int]$Max = 30)
-    $EvtxPath = "\\$ComputerName\C$\Windows\System32\winevt\Logs\System.evtx"
     $SinceUtc = $Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.000Z')
     $IdFilter = (@(41, 109, 1074, 1076, 6005, 6006, 6008, 6009, 6013, 12, 13, 19, 20, 43) | ForEach-Object { "EventID=$_" }) -join ' or '
     $XPath    = "*[System[($IdFilter) and TimeCreated[@SystemTime>='$SinceUtc']]]"
 
     $Events = New-Object System.Collections.Generic.List[object]
-    $Reader = $null
+    $Log    = $null
     try {
-        $Query = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery(
-            $EvtxPath, [System.Diagnostics.Eventing.Reader.PathType]::FilePath, $XPath)
-        $Query.ReverseDirection = $true
-        $Reader = New-Object System.Diagnostics.Eventing.Reader.EventLogReader($Query)
+        $Log = Open-RemoteSystemLog -ComputerName $ComputerName -XPath $XPath
         while ($Events.Count -lt $Max) {
-            $R = $Reader.ReadEvent()
+            $R = $Log.Reader.ReadEvent()
             if ($null -eq $R) { break }
             try {
                 $Msg = $null
@@ -682,7 +711,7 @@ function Get-RemoteRebootEvents {
             } finally { $R.Dispose() }
         }
     } finally {
-        if ($null -ne $Reader) { $Reader.Dispose() }
+        Close-RemoteSystemLog $Log
     }
     $Events.Reverse()   # oldest first
     $Events
@@ -697,7 +726,7 @@ function Write-RebootEvents {
         $Events = @(Get-RemoteRebootEvents -ComputerName $Server -Since $Since -Max $Max)
         Write-Log "[Events][$Server] ${Label}: $($Events.Count) boot/shutdown/update event(s) since $(Format-Time $Since) (read in $($Sw.ElapsedMilliseconds) ms)" 'DEBUG' -Code 'server.events' -Data ([ordered]@{ label = $Label; events = $Events })
     } catch {
-        Write-Log "[Events][$Server] ${Label}: System.evtx not readable: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'server.events.error' -Data (Get-ErrorDetail $_)
+        Write-Log "[Events][$Server] ${Label}: System log not readable: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'server.events.error' -Data (Get-ErrorDetail $_)
     }
 }
 
@@ -1558,8 +1587,14 @@ function Invoke-Wave {
         try {
             $Info = Get-ServerStatus -ComputerName $Server
             if (-not ($ForceRebootAll -or $Info.NeedsReboot -eq $true)) {
-                $St.Action = 'Skipped (no reboot required)'
-                Write-Log "[Reboot][$Server] SKIPPED - no reboot required (NeedsReboot: $(Format-Flag $Info.NeedsReboot))." 'INFO' -Code 'server.skip'
+                if ($null -eq $Info.NeedsReboot) {
+                    # Not rebooted because the script could not tell - that is not "nothing to do"
+                    $St.Action = 'Skipped (reboot state unknown)'
+                    Write-Log "[Reboot][$Server] SKIPPED - pending reboot state unknown ($($Info.PendingReasons)). Start the Remote Registry service on the server, or use -RebootAll." 'WARN' -Code 'server.skip.unknown'
+                } else {
+                    $St.Action = 'Skipped (no reboot required)'
+                    Write-Log "[Reboot][$Server] SKIPPED - no reboot required." 'INFO' -Code 'server.skip'
+                }
                 continue
             }
 
@@ -2180,7 +2215,8 @@ try {
     $Rebooted     = @($Summary | Where-Object { $_.Status -eq 'Rebooted' }).Count
     $NotRebooted  = @($Summary | Where-Object { $_.Status -eq 'NOT REBOOTED' }).Count
     $Unreachable  = @($Summary | Where-Object { $_.Status -eq 'Unreachable' }).Count
-    $Skipped      = @($Summary | Where-Object { $_.Action -like 'Skipped*' }).Count
+    $Skipped      = @($Summary | Where-Object { $_.Action -eq 'Skipped (no reboot required)' }).Count
+    $SkipUnknown  = @($Summary | Where-Object { $_.Action -eq 'Skipped (reboot state unknown)' })
     $Errors       = @($Summary | Where-Object { $_.Action -eq 'Error' }).Count
     $NotReached   = @($Summary | Where-Object { $_.Action -eq 'Not reached' }).Count
     $StillPending = @($Summary | Where-Object { $_.StillNeedsReboot -eq 'True' }).Count
@@ -2189,7 +2225,7 @@ try {
     $BuildOk       = @($Summary | Where-Object { $_.BuildCheck -eq 'OK' }).Count
     $BuildProblems = @($Summary | Where-Object { $_.BuildAttention -eq $true })
 
-    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count
+    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count
 
     # Per-server timelines (debug log only)
     foreach ($St in $State.Values) {
@@ -2207,6 +2243,7 @@ try {
     Write-Log "  Reboot issued but NOT verified : $NotRebooted"
     Write-Log "  Unreachable at post-check      : $Unreachable"
     Write-Log "  Skipped (no reboot required)   : $Skipped"
+    Write-Log "  Skipped (reboot state unknown) : $($SkipUnknown.Count)"
     Write-Log "  Errors before/at reboot        : $Errors"
     Write-Log "  Not reached (run aborted)      : $NotReached"
     Write-Log "  Still flagged pending reboot   : $StillPending"
@@ -2216,6 +2253,9 @@ try {
     Write-Log "  Build BEHIND / not verified    : $($BuildProblems.Count)"
     foreach ($S in $BuildProblems) {
         Write-Log "  !! Build $($S.Server): $($S.VersionAfter) [$($S.OsName)] $($S.BuildCheck)$(if ($S.ExpectedBuild) { ", expected $($S.ExpectedBuild)" })" 'ERROR'
+    }
+    if ($SkipUnknown.Count -gt 0) {
+        Write-Log "  !! Pending reboot not readable (Remote Registry service?), not rebooted: $(($SkipUnknown | ForEach-Object { $_.Server }) -join ', ')" 'ERROR'
     }
     if ($StillDrained.Count -gt 0) {
         Write-Log "  !! Restore health file manually on: $(($StillDrained | ForEach-Object { $_.Server }) -join ', ')" 'ERROR'

@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.3.0
+ Staged-Reboot.ps1  -  version 2.3.1
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -88,8 +88,14 @@ Network from the admin host to every target
   * TCP 445 (SMB): admin shares C$ and IPC$, Kerberos single sign-on.
   * Remote Registry service running on the targets (pending-reboot
     detection and OS build). If it is stopped, the pending flag is
-    "Unknown" and the server is skipped unless -RebootAll is used, and the
+    "Unknown": the server is skipped as "Skipped (reboot state unknown)"
+    (counts as ATTENTION REQUIRED) unless -RebootAll is used, and the
     build is taken from the ntoskrnl.exe file version instead.
+  * Optional: RPC (TCP 135 + dynamic ports, firewall group "Remote Event
+    Log Management") for the System event log: exact boot time (event
+    6005) and boot/shutdown/update events in the debug log. Without it the
+    boot time comes from the pagefile.sys timestamp, which also works for
+    reboot verification.
   * SQL_AG waves also: TCP 1433 or the instance port (UDP 1434 for named
     instances) and RPC (TCP 135 + dynamic ports) to every SQL node.
 
@@ -476,8 +482,9 @@ What the debug log records
   Status                       Rebooted | NOT REBOOTED | Unreachable |
                                Online (not rebooted)
   Action                       Reboot issued / Rebooted | Skipped (no reboot
-                               required) | Error | Not reached (run aborted
-                               before this server) | DryRun (simulated)
+                               required) | Skipped (reboot state unknown) |
+                               Error | Not reached (run aborted before this
+                               server) | DryRun (simulated)
   F5State                      InPool | DRAINED | NoHealthFile | Unknown
   ClusterNodeState             Up / Paused / Down ... (SQL_AG servers)
   SqlBefore, SqlAfter          AG=role/health per AG on the node
@@ -544,9 +551,14 @@ Build BEHIND
   * Check the number in the expected builds file is right for that
     Windows version.
 
-Server always "Skipped (no reboot required)" with NeedsReboot Unknown
-  Remote Registry is not running on it. Start the service, or use
-  -RebootAll.
+Server "Skipped (reboot state unknown)"
+  The remote registry could not be opened ("The network path was not
+  found" while C$ works = the Remote Registry service is stopped or
+  disabled on it). Check and start it from the admin host:
+    sc.exe \\<server> qc RemoteRegistry
+    sc.exe \\<server> config RemoteRegistry start= demand
+    sc.exe \\<server> start RemoteRegistry
+  Or use -RebootAll for that run.
 
 
 ------------------------------------------------------------------------------
@@ -560,8 +572,10 @@ Server always "Skipped (no reboot required)" with NeedsReboot Unknown
     output). Use -LogLevel Debug if that matters.
   * The script path in the run environment shows the folder the script is
     run from.
-  * Reading the System event log of a target needs admin rights there; if
-    it fails it is only logged (DEBUG) and the pagefile timestamp is used
+  * Reading the System event log of a target needs admin rights there and
+    RPC through the firewall; if it fails it is only logged (DEBUG), the
+    server's event log is not tried again for 5 minutes, and the pagefile
+    timestamp is used
     for the boot time.
   * The admin host is detected by name (and localhost / 127.0.0.1 / ::1):
     a CSV line with the admin host's real IP address is not caught.
@@ -577,6 +591,12 @@ Server always "Skipped (no reboot required)" with NeedsReboot Unknown
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.3.1  Fixes from a real dry run: the System event log is read over RPC
+         (a live System.evtx can not be opened over C$ - the Event Log
+         service keeps it locked). A server whose pending-reboot state can
+         not be read is now "Skipped (reboot state unknown)", logged as WARN
+         and counted as ATTENTION REQUIRED, not "no reboot required".
+         Windows error text no longer ends with a line break in the log.
   2.3.0  expected_builds.csv next to the script is used automatically when
          -ExpectedBuildsPath is left out; WARN when the file is older than
          35 days.
