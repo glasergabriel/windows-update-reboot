@@ -90,20 +90,20 @@
             (or per AG: GRANT ALTER ON AVAILABILITY GROUP::[AGName] TO ...)
 
 .EXAMPLE
-    .\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv
+    .\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv
     Dry run. Nothing is changed (SQL and cluster state is read and the
     planned failovers are logged).
 
 .EXAMPLE
-    .\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live -RebootAll
+    .\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live -RebootAll
     Live run, reboots every server. Asks you to type REBOOT first.
 
 .EXAMPLE
-    .\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live
+    .\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live
     Live run, only servers with a pending reboot. Asks you to type REBOOT first.
 
 .EXAMPLE
-    powershell.exe -NoProfile -File C:\Scripts\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live -RebootAll -Force
+    powershell.exe -NoProfile -File C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live -RebootAll -Force
     Unattended live run (scheduled task). No prompt.
 #>
 #Requires -Version 5.1
@@ -118,7 +118,7 @@ param(
     [switch]$Force,
 
     [string]$DomainSuffix = '.msite.ad.mehes.gov.il',              # leading dot optional
-    [string]$OutputDir = 'C:\Scripts',
+    [string]$OutputDir = 'C:\Scripts\stage-reboot',
     [string]$F5HealthRelPath = 'C$\inetpub\wwwroot\health.txt',   # path under \\<server>\
 
     [ValidateRange(5, 240)]  [int]$RebootTimeoutMinutes   = 30,   # max wait for a wave (or one serial node) to come back rebooted

@@ -57,7 +57,7 @@ reboots every server in the CSV.
   Staged-Reboot.ps1          The script. Keep it pure ASCII when editing
                              (Windows PowerShell 5.1 reads files without a
                              BOM as ANSI).
-  msite_waves.example.csv    Example CSV. Copy to C:\Scripts\msite_waves.csv
+  msite_waves.example.csv    Example CSV. Copy to C:\Scripts\stage-reboot\msite_waves.csv
                              and replace the names.
   expected_builds.example.csv
                              Example expected-builds file (section 7a).
@@ -67,7 +67,7 @@ reboots every server in the CSV.
   readme.txt                 This file.
 
 Full built-in help:
-  Get-Help C:\Scripts\Staged-Reboot.ps1 -Full
+  Get-Help C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Full
 
 
 ------------------------------------------------------------------------------
@@ -179,7 +179,7 @@ the top shows every wave in run order with its servers.
   -DomainSuffix <suffix>         Added to short names.
                                  Default .msite.ad.mehes.gov.il
   -OutputDir <folder>            Where run folders and zips go.
-                                 Default C:\Scripts
+                                 Default C:\Scripts\stage-reboot
   -F5HealthRelPath <path>        Health file path under \\server\.
                                  Default C$\inetpub\wwwroot\health.txt
   -RebootTimeoutMinutes <n>      Max wait for a wave (or one serial node)
@@ -205,25 +205,25 @@ Open PowerShell as administrator on the admin host.
 1) Dry run - ALWAYS FIRST. Changes nothing. Shows the plan, checks every
    server, reads SQL/cluster state and logs which AG would fail over where.
 
-     C:\Scripts\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv
+     C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv
 
    To see the plan as if every server needed a reboot, add -RebootAll.
 
 2) Live run, only servers with a pending reboot. Asks you to type REBOOT:
 
-     C:\Scripts\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live
+     C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live
 
 3) Live run, every server in the CSV:
 
-     C:\Scripts\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live -RebootAll
+     C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live -RebootAll
 
 4) Live run with this month's expected builds (recommended every month):
 
-     C:\Scripts\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live -ExpectedBuildsPath C:\Scripts\expected_builds.csv
+     C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live -ExpectedBuildsPath C:\Scripts\stage-reboot\expected_builds.csv
 
 5) Unattended (scheduled task). No prompt:
 
-     powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live -Force -ExpectedBuildsPath C:\Scripts\expected_builds.csv
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live -Force -ExpectedBuildsPath C:\Scripts\stage-reboot\expected_builds.csv
 
    Run the task as the admin account, "Run whether user is logged on or
    not", "Run with highest privileges". Without -Force an unattended live
@@ -362,7 +362,7 @@ servers really moved to a new build in this run.
 ------------------------------------------------------------------------------
 Every run gets its own folder (RunId = date_time of the start):
 
-  C:\Scripts\StagedReboot_<RunId>\
+  C:\Scripts\stage-reboot\StagedReboot_<RunId>\
     LOCAL_ONLY_real_names\          REAL NAMES - keep it on this host
       Reboot_Summary_Report.csv     per-server report, real names + alias
       alias_map.csv                 alias -> real name (SRV-01 = ...)
@@ -371,7 +371,7 @@ Every run gets its own folder (RunId = date_time of the start):
       events.jsonl                  same events, one JSON object per line
       summary_report.csv            the report, sanitized
       sanitizer_check.txt           result of the leak check
-  C:\Scripts\StagedReboot_<RunId>_debug_bundle.zip
+  C:\Scripts\stage-reboot\StagedReboot_<RunId>_debug_bundle.zip
                                     debug_bundle zipped (only if clean)
 
 What to bring back for analysis: the _debug_bundle.zip. Nothing else.
