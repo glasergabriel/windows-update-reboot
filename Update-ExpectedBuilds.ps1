@@ -1,4 +1,6 @@
 #Requires -Version 5.1
+# Update-ExpectedBuilds.ps1 - version 1.5.0
+
 <#
 .SYNOPSIS
     Writes expected_builds.csv for Staged-Reboot.ps1 from SCCM.

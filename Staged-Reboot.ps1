@@ -1,3 +1,5 @@
+# Staged-Reboot.ps1 - version 2.4.0   (keep in sync with $ScriptVersion below)
+
 <#
 .SYNOPSIS
     Staged, verified reboot of servers in waves, with F5 drain and SQL Always On
