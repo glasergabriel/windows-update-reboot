@@ -28,16 +28,18 @@ not fall back to NTLM unless the target is in the client's TrustedHosts.
   [ ] Confirm Kerberos is the problem (error 0x7 = principal unknown):
         klist get WSMAN/SERVER.FQDN
   [ ] Check -DomainSuffix is the servers' real AD DNS domain (not an alias)
-  [ ] Pick a fix:
-      a) Domain admins: forest trust with name suffix routing enabled for
-         the mdev suffix -> Kerberos works, no change on the admin host
-      b) Admin host only: allow NTLM for mdev in WinRM TrustedHosts
+  [ ] Pick a fix (the trust stays as it is - no forest trust):
+      a) Admin host only: allow NTLM for mdev in WinRM TrustedHosts
          (trade-off: the server is not mutually authenticated):
            Get-Item WSMan:\localhost\Client\TrustedHosts
            Set-Item WSMan:\localhost\Client\TrustedHosts -Value '*.MDEV.SUFFIX' -Concatenate -Force
          then test:
            Invoke-Command -ComputerName SERVER.FQDN -ScriptBlock { hostname }
-      c) Run the mdev waves from an admin host inside the mdev domain
+      b) Run the mdev waves from an admin host inside the mdev domain
+      c) Neither: rely on the script's fallback (task 2). Build is then
+         read from the servicing package files, pending reboot only from
+         the WinSxS marker files - servers without a marker stay
+         "reboot state unknown" unless -RebootAll is used
 
 
 ------------------------------------------------------------------------------
