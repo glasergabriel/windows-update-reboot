@@ -15,15 +15,29 @@ The 13 mdev servers that have Remote Registry disabled all fail WinRM with
 "Kerberos authentication: Cannot find the computer SRV-xx" (about 15 ms).
 SMB still works because it falls back to NTLM; WinRM does not.
 Affected (mdev run): SRV-01, 07, 12, 14, 15, 16, 18, 21, 24, 25, 26, 34, 37.
-Likely cause: the admin host's domain has no Kerberos path to the mdev
-domain, or the -DomainSuffix used does not match the servers' AD DNS names.
+mdev IS trusted by the admin host's domain. A trust that works for SMB
+but not for Kerberos is typically an EXTERNAL trust (or a forest trust
+without name suffix routing for the mdev suffix): the admin host's KDC
+cannot find the mdev computer's SPN, so Kerberos fails. SMB and the event
+log still work because they fall back to NTLM over the trust. WinRM does
+not fall back to NTLM unless the target is in the client's TrustedHosts.
 
-  [ ] Test-WSMan SERVER.FQDN -Authentication Kerberos
-  [ ] setspn -Q WSMAN/SERVER.FQDN
-  [ ] klist get HTTP/SERVER.FQDN
-  [ ] Check that -DomainSuffix is the servers' real AD DNS domain
-  [ ] If there is no trust: run the mdev waves from an admin host in the
-      mdev domain
+  [ ] Trust type (on the admin host). "FOREST_TRANSITIVE" = forest trust;
+      without it = external trust:
+        nltest /domain_trusts /v
+  [ ] Confirm Kerberos is the problem (error 0x7 = principal unknown):
+        klist get WSMAN/SERVER.FQDN
+  [ ] Check -DomainSuffix is the servers' real AD DNS domain (not an alias)
+  [ ] Pick a fix:
+      a) Domain admins: forest trust with name suffix routing enabled for
+         the mdev suffix -> Kerberos works, no change on the admin host
+      b) Admin host only: allow NTLM for mdev in WinRM TrustedHosts
+         (trade-off: the server is not mutually authenticated):
+           Get-Item WSMan:\localhost\Client\TrustedHosts
+           Set-Item WSMan:\localhost\Client\TrustedHosts -Value '*.MDEV.SUFFIX' -Concatenate -Force
+         then test:
+           Invoke-Command -ComputerName SERVER.FQDN -ScriptBlock { hostname }
+      c) Run the mdev waves from an admin host inside the mdev domain
 
 
 ------------------------------------------------------------------------------
