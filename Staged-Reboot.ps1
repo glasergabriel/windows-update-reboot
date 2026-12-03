@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.5.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.6.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -167,9 +167,10 @@ param(
 #
 # Requirements on the targets:
 # - Admin share (C$) and IPC$ reachable over TCP 445 with the caller's Kerberos SSO
-# - Remote Registry service running, OR PowerShell remoting (WinRM, TCP 5985)
-#   enabled: OS build and pending-reboot flags. If both fail the flag is
-#   reported as "Unknown" instead of a false "False"
+# - One of, tried in this order: Remote Registry service running, PowerShell
+#   remoting (WinRM, TCP 5985), or WMI over DCOM (TCP 135 + dynamic RPC ports):
+#   OS build and pending-reboot flags. If all fail the flag is reported as
+#   "Unknown" instead of a false "False"
 # - Optional: RPC to the Event Log service (exact boot time, events in the log)
 # - SQL_AG waves: see Get-Help .\Staged-Reboot.ps1 -Full (NOTES)
 #
@@ -180,7 +181,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.5.0'
+$ScriptVersion = '2.6.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -854,16 +855,81 @@ function Get-StateViaWinRm {
         return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Reason }
     }
     $WinRmFailures.Remove($ComputerName)
+    return ConvertTo-RemoteState -Raw $R -Source 'WinRM'
+}
 
-    $Name = $R.Name
-    if ($R.Display) { $Name = "$Name ($($R.Display))" }
-    $Os = [PSCustomObject]@{ Build = [int]$R.Build; Ubr = [int]$R.Ubr; Version = "10.0.$($R.Build).$($R.Ubr)"; Name = $Name; Source = 'WinRM'; Error = $null }
+# ------------------------------------------------------------------------------
+# Same values again, read through WMI (StdRegProv) over DCOM/RPC (TCP 135 +
+# dynamic ports, firewall group "Windows Management Instrumentation (WMI)").
+# Used when Remote Registry is off AND WinRM fails. WMI does not need the
+# Remote Registry service, and DCOM falls back to NTLM like SMB does, so it
+# also works across an external trust where WinRM's Kerberos fails and the
+# WinRM TrustedHosts list is locked by Group Policy.
+# Same 5-minute failure cache as WinRM: a blocked RPC call can hang ~20 s.
+# ------------------------------------------------------------------------------
+$WmiFailures = @{}
+$WmiOptions  = New-CimSessionOption -Protocol Dcom
+$HklmHive    = [uint32]2147483650   # HKEY_LOCAL_MACHINE for StdRegProv
+
+function Get-StateViaWmi {
+    param([string]$ComputerName)
+    $Failure = $WmiFailures[$ComputerName]
+    if ($null -ne $Failure -and ((Get-Date) - $Failure.At).TotalMinutes -lt 5) {
+        return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Failure.Reason }
+    }
+    $Cim = $null
+    try {
+        $null = Test-TcpPort -ComputerName $ComputerName -Port 135 -TimeoutMs 1500
+        $Cim  = New-CimSession -ComputerName $ComputerName -SessionOption $WmiOptions -OperationTimeoutSec 30 -ErrorAction Stop
+
+        # One StdRegProv call; ReturnValue 0 = found, 2 = key/value not found
+        $Reg = {
+            param([string]$Method, [string]$Key, [string]$Value)
+            $Arguments = @{ hDefKey = $HklmHive; sSubKeyName = $Key }
+            if ($Value) { $Arguments.sValueName = $Value }
+            Invoke-CimMethod -CimSession $Cim -Namespace 'root/default' -ClassName 'StdRegProv' -MethodName $Method -Arguments $Arguments -ErrorAction Stop
+        }
+        $CvKey  = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+        $Base   = 'SOFTWARE\Microsoft\Windows\CurrentVersion'
+        $Ubr    = & $Reg 'GetDWORDValue' $CvKey 'UBR'
+        if ($Ubr.ReturnValue -ne 0) { throw "StdRegProv GetDWORDValue UBR returned $($Ubr.ReturnValue)" }
+        $Display = "$((& $Reg 'GetStringValue' $CvKey 'DisplayVersion').sValue)"
+        if (-not $Display) { $Display = "$((& $Reg 'GetStringValue' $CvKey 'ReleaseId').sValue)" }
+        $Pfro   = (& $Reg 'GetMultiStringValue' 'SYSTEM\CurrentControlSet\Control\Session Manager' 'PendingFileRenameOperations').sValue
+        $R = [PSCustomObject]@{
+            Build          = "$((& $Reg 'GetStringValue' $CvKey 'CurrentBuildNumber').sValue)"
+            Ubr            = "$($Ubr.uValue)"
+            Name           = "$((& $Reg 'GetStringValue' $CvKey 'ProductName').sValue)"
+            Display        = $Display
+            PfroCount      = @($Pfro | Where-Object { $_ }).Count
+            RebootPending  = ((& $Reg 'EnumKey' "$Base\Component Based Servicing\RebootPending").ReturnValue -eq 0)
+            RebootRequired = ((& $Reg 'EnumKey' "$Base\WindowsUpdate\Auto Update\RebootRequired").ReturnValue -eq 0)
+        }
+        if ($R.Build -notmatch '^\d+$' -or $R.Ubr -notmatch '^\d+$') { throw "CurrentBuildNumber '$($R.Build)' / UBR '$($R.Ubr)' not usable" }
+    } catch {
+        $Reason = "WMI (DCOM) failed: $((Get-InnermostMessage $_.Exception).TrimEnd('.'))"
+        $WmiFailures[$ComputerName] = [PSCustomObject]@{ At = Get-Date; Reason = $Reason }
+        return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Reason }
+    } finally {
+        if ($null -ne $Cim) { Remove-CimSession -CimSession $Cim -ErrorAction SilentlyContinue }
+    }
+    $WmiFailures.Remove($ComputerName)
+    return ConvertTo-RemoteState -Raw $R -Source 'WMI'
+}
+
+# Raw values from WinRM or WMI -> Os and Pending objects in the same shape as
+# Get-RemoteOsInfo / Get-PendingRebootState return them.
+function ConvertTo-RemoteState {
+    param($Raw, [string]$Source)
+    $Name = $Raw.Name
+    if ($Raw.Display) { $Name = "$Name ($($Raw.Display))" }
+    $Os = [PSCustomObject]@{ Build = [int]$Raw.Build; Ubr = [int]$Raw.Ubr; Version = "10.0.$($Raw.Build).$($Raw.Ubr)"; Name = $Name; Source = $Source; Error = $null }
 
     $Reasons = New-Object System.Collections.Generic.List[string]
-    if ($R.PfroCount -gt 0) { $Reasons.Add("PendingFileRenameOperations($($R.PfroCount) entries)") }
-    if ($R.RebootPending)   { $Reasons.Add('RebootPending') }
-    if ($R.RebootRequired)  { $Reasons.Add('RebootRequired') }
-    $Pending = [PSCustomObject]@{ NeedsReboot = ($Reasons.Count -gt 0); Reasons = ($Reasons -join ', '); Source = 'WinRM'; RegError = $null }
+    if ($Raw.PfroCount -gt 0) { $Reasons.Add("PendingFileRenameOperations($($Raw.PfroCount) entries)") }
+    if ($Raw.RebootPending)   { $Reasons.Add('RebootPending') }
+    if ($Raw.RebootRequired)  { $Reasons.Add('RebootRequired') }
+    $Pending = [PSCustomObject]@{ NeedsReboot = ($Reasons.Count -gt 0); Reasons = ($Reasons -join ', '); Source = $Source; RegError = $null }
 
     return [PSCustomObject]@{ Os = $Os; Pending = $Pending; Error = $null }
 }
@@ -901,27 +967,37 @@ function Get-ServerStatus {
             catch { $RegError = Get-InnermostMessage $_.Exception; $Diag.registry_error = $RegError }
             $Diag.registry_open_ms = $Sw.ElapsedMilliseconds
 
-            # Remote Registry off: read the same values through PowerShell remoting
-            $ViaWinRm = $null
+            # Remote Registry off: read the same values through PowerShell
+            # remoting, and if that fails too, through WMI over DCOM
+            $ViaRemote = $null
             if ($null -eq $Hklm) {
                 $Sw.Restart()
-                $ViaWinRm = Get-StateViaWinRm -ComputerName $ComputerName
+                $ViaRemote = Get-StateViaWinRm -ComputerName $ComputerName
                 $Diag.winrm_ms = $Sw.ElapsedMilliseconds
-                if ($ViaWinRm.Error) {
-                    $Diag.winrm_error = $ViaWinRm.Error
-                    $RegError = "$RegError; $($ViaWinRm.Error)"
+                if ($ViaRemote.Error) {
+                    $Diag.winrm_error = $ViaRemote.Error
+                    $RegError = "$RegError; $($ViaRemote.Error)"
+                    $Sw.Restart()
+                    $ViaWmi = Get-StateViaWmi -ComputerName $ComputerName
+                    $Diag.wmi_ms = $Sw.ElapsedMilliseconds
+                    if ($ViaWmi.Error) {
+                        $Diag.wmi_error = $ViaWmi.Error
+                        $RegError = "$RegError; $($ViaWmi.Error)"
+                    } else {
+                        $ViaRemote = $ViaWmi
+                    }
                 }
             }
             try {
                 $Sw.Restart()
-                $Os = if ($ViaWinRm -and $ViaWinRm.Os) { $ViaWinRm.Os } else { Get-RemoteOsInfo -ComputerName $ComputerName -Hklm $Hklm -RegError $RegError }
+                $Os = if ($ViaRemote -and $ViaRemote.Os) { $ViaRemote.Os } else { Get-RemoteOsInfo -ComputerName $ComputerName -Hklm $Hklm -RegError $RegError }
                 $Diag.os_ms        = $Sw.ElapsedMilliseconds
                 $Diag.os_name      = $Os.Name
                 $Diag.build_source = $Os.Source
                 if ($Os.Error) { $Diag.os_error = $Os.Error }
 
                 $Sw.Restart()
-                $Pending = if ($ViaWinRm -and $ViaWinRm.Pending) { $ViaWinRm.Pending } else { Get-PendingRebootState -ComputerName $ComputerName -Hklm $Hklm -RegError $RegError }
+                $Pending = if ($ViaRemote -and $ViaRemote.Pending) { $ViaRemote.Pending } else { Get-PendingRebootState -ComputerName $ComputerName -Hklm $Hklm -RegError $RegError }
                 $Diag.pending_ms     = $Sw.ElapsedMilliseconds
                 $Diag.pending_source = $Pending.Source
                 if ($Pending.RegError) { $Diag.pending_error = $Pending.RegError }
@@ -1659,7 +1735,7 @@ function Invoke-Wave {
                 if ($null -eq $Info.NeedsReboot) {
                     # Not rebooted because the script could not tell - that is not "nothing to do"
                     $St.Action = 'Skipped (reboot state unknown)'
-                    Write-Log "[Reboot][$Server] SKIPPED - pending reboot state unknown ($($Info.PendingReasons)). Neither Remote Registry nor PowerShell remoting answered - enable one of them, or use -RebootAll." 'WARN' -Code 'server.skip.unknown'
+                    Write-Log "[Reboot][$Server] SKIPPED - pending reboot state unknown ($($Info.PendingReasons)). Remote Registry, PowerShell remoting and WMI all failed - enable one of them, or use -RebootAll." 'WARN' -Code 'server.skip.unknown'
                 } else {
                     $St.Action = 'Skipped (no reboot required)'
                     Write-Log "[Reboot][$Server] SKIPPED - no reboot required." 'INFO' -Code 'server.skip'
@@ -2030,7 +2106,8 @@ try {
     # (persistent, on THIS host only - nothing changes on any target, also in a
     # dry run). Kerberos is still tried first; with the NTLM fallback the target
     # is not mutually authenticated. The previous list is not logged (it may
-    # hold names the sanitizer does not know).
+    # hold names the sanitizer does not know). When Group Policy owns the list it
+    # cannot be changed here; Get-StateViaWmi (DCOM, NTLM fallback) covers that.
     if ($DomainSuffix) {
         $TrustPattern = "*$DomainSuffix"
         try {
@@ -2043,7 +2120,12 @@ try {
                 Write-Log "WinRM TrustedHosts on this host: added '$TrustPattern' ($($TrustedSet.Count) entr$(if ($TrustedSet.Count -eq 1) { 'y' } else { 'ies' }) before) - NTLM fallback for targets whose domain has no Kerberos trust." 'WARN' -Code 'prereq.winrm.trusted.added'
             }
         } catch {
-            Write-Log "WinRM TrustedHosts could not be checked or set: $((Get-InnermostMessage $_.Exception).TrimEnd('.')). Targets without Remote Registry may end up 'reboot state unknown'." 'WARN' -Code 'prereq.winrm.trusted.error'
+            $Why = (Get-InnermostMessage $_.Exception).TrimEnd('.')
+            if ($Why -match 'controlled by polic') {
+                Write-Log "WinRM TrustedHosts is set by Group Policy on this host - not changed. Targets without Remote Registry where WinRM Kerberos fails are read through WMI (DCOM) instead." 'INFO' -Code 'prereq.winrm.trusted.gpo'
+            } else {
+                Write-Log "WinRM TrustedHosts could not be checked or set: $Why. Targets without Remote Registry are read through WMI (DCOM) if WinRM fails." 'WARN' -Code 'prereq.winrm.trusted.error'
+            }
         }
     }
 
@@ -2352,7 +2434,7 @@ try {
         Write-Log "  !! Build $($S.Server): $($S.VersionAfter) [$($S.OsName)] $($S.BuildCheck)$(if ($S.ExpectedBuild) { ", expected $($S.ExpectedBuild)" })" 'ERROR'
     }
     if ($SkipUnknown.Count -gt 0) {
-        Write-Log "  !! Pending reboot not readable (Remote Registry and WinRM failed), not rebooted: $(($SkipUnknown | ForEach-Object { $_.Server }) -join ', ')" 'ERROR'
+        Write-Log "  !! Pending reboot not readable (Remote Registry, WinRM and WMI failed), not rebooted: $(($SkipUnknown | ForEach-Object { $_.Server }) -join ', ')" 'ERROR'
     }
     if ($StillDrained.Count -gt 0) {
         Write-Log "  !! Restore health file manually on: $(($StillDrained | ForEach-Object { $_.Server }) -join ', ')" 'ERROR'

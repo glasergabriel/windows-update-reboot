@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.5.0
+ Staged-Reboot.ps1  -  version 2.6.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -98,11 +98,17 @@ Network from the admin host to every target
     to that list once (persistent, on the admin host only - also in a dry
     run; nothing changes on any target). Kerberos is still tried first.
     Trade-off: with the NTLM fallback the target is not mutually
-    authenticated. Needs the WinRM service running on the admin host; if
-    the list cannot be set, a WARN line says so. To see or undo it:
+    authenticated. Needs the WinRM service running on the admin host. If
+    Group Policy sets the list, it cannot be changed (INFO line) and the
+    next fallback below is used. To see or undo it:
       Get-Item WSMan:\localhost\Client\TrustedHosts
       Set-Item WSMan:\localhost\Client\TrustedHosts -Value '<previous list>' -Force
-    If both fail, the pending flag is "Unknown": the server is skipped as
+    When WinRM fails too, the values are read through WMI over DCOM
+    (StdRegProv; source "WMI" in the debug log). Needs RPC: TCP 135 +
+    dynamic ports, firewall group "Windows Management Instrumentation
+    (WMI)". DCOM falls back to NTLM like SMB does, so it works across an
+    external trust without TrustedHosts.
+    If all three fail, the pending flag is "Unknown": the server is skipped as
     "Skipped (reboot state unknown)" (counts as ATTENTION REQUIRED) unless
     -RebootAll is used, and the build is taken from the ntoskrnl.exe file
     version instead.
@@ -577,10 +583,11 @@ Build BEHIND
     Windows version.
 
 Server "Skipped (reboot state unknown)"
-  Neither the remote registry nor PowerShell remoting answered. The
-  winrm_error field in the debug log says why remoting failed. Test it
-  from the admin host with the real name:
+  The remote registry, PowerShell remoting and WMI all failed. The
+  winrm_error and wmi_error fields in the debug log say why. Test from
+  the admin host with the real name:
     Invoke-Command -ComputerName <server> -ScriptBlock { hostname }
+    Get-CimInstance Win32_OperatingSystem -CimSession (New-CimSession <server> -SessionOption (New-CimSessionOption -Protocol Dcom))
   Or use -RebootAll for that run.
 
 
@@ -614,6 +621,11 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.6.0  Third way to read the OS build and pending-reboot flags: WMI
+         over DCOM, used when Remote Registry is off and WinRM fails (e.g.
+         Kerberos fails over an external trust and Group Policy locks
+         WinRM TrustedHosts). A TrustedHosts list set by Group Policy is
+         now an INFO line, not a WARN.
   2.5.0  At start, "*<DomainSuffix>" is added to the admin host's WinRM
          TrustedHosts (once), so WinRM can fall back to NTLM for targets in
          a domain reached over an external trust.

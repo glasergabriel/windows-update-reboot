@@ -1,6 +1,6 @@
 ==============================================================================
  TODO - open tasks after the dry runs of 2026-12-03
- (Staged-Reboot 2.4.1, Update-ExpectedBuilds 1.5.0)
+ (Staged-Reboot 2.5.0 / now 2.6.0, Update-ExpectedBuilds 1.5.0)
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
 names are in the local report of that run:
@@ -28,16 +28,25 @@ not fall back to NTLM unless the target is in the client's TrustedHosts.
   [ ] Confirm Kerberos is the problem (error 0x7 = principal unknown):
         klist get WSMAN/SERVER.FQDN
   [ ] Check -DomainSuffix is the servers' real AD DNS domain (not an alias)
-  DECIDED (2.5.0): the script itself adds "*<DomainSuffix>" to the admin
-  host's WinRM TrustedHosts at start (option a below, automated). The
-  trust stays as it is; the PDQ server is in msite too, so no help there.
-  [ ] Copy Staged-Reboot.ps1 2.5.0 to the admin host
-  [ ] WinRM service running on the admin host:  Get-Service WinRM
-  [ ] Dry run of mdev_waves.csv with -LogLevel Debug. Expect the WARN
-      line "WinRM TrustedHosts on this host: added ..." the first time,
-      then build_source WinRM on the 13 servers and no
-      "reboot state unknown"
-  [ ] If WinRM still fails: send the debug log (winrm_error field)
+  TRIED (2.5.0): the script tried to add "*<DomainSuffix>" to the admin
+  host's WinRM TrustedHosts, but the 2.5.0 dry run showed Group Policy
+  controls that list ("controlled by policies"), so it cannot be changed.
+  7 of the 13 were still handled through the WinSxS marker files; 6 stay
+  "reboot state unknown": SRV-12, 16, 21, 24, 34, 37.
+  NEW (2.6.0): third fallback, WMI over DCOM (no TrustedHosts needed,
+  NTLM fallback like SMB). The event log over RPC already works on these
+  servers, so RPC is open at least for that.
+  [ ] Copy Staged-Reboot.ps1 2.6.0 to the admin host
+  [ ] Dry run of mdev_waves.csv with -LogLevel Debug. Expect build_source
+      WMI on the 13 servers and no "reboot state unknown"
+  [ ] If WMI fails too: send the debug log (wmi_error field). Test by hand:
+        Get-CimInstance Win32_OperatingSystem -CimSession (New-CimSession SERVER.FQDN -SessionOption (New-CimSessionOption -Protocol Dcom))
+      If the target firewall blocks it: enable the rule group
+      "Windows Management Instrumentation (WMI)" for the admin host, OR
+      ask the GPO owner to add *.MDEV.SUFFIX to the policy
+      Computer Configuration > Administrative Templates > Windows
+      Components > Windows Remote Management > WinRM Client > Trusted Hosts
+      (for the admin host only)
 
   Options that were considered:
       a) Admin host only: allow NTLM for mdev in WinRM TrustedHosts
@@ -63,6 +72,8 @@ is NOT the real build (SRV-16 showed 26100.9974 instead of 33822). The 6
 "BEHIND - update not installed" results of the mdev run (SRV-12, 16, 21,
 24, 34, 37) are probably false.
 The plan is to read the build from the update package file names instead.
+With 2.6.0 the WMI fallback (task 1) reads the real build from the
+registry; this task is only needed if WMI fails too.
 Run this for SRV-16 (Server 2025) and SRV-12 (Server 2022) and send the
 output, so the script can be changed:
 
@@ -73,7 +84,7 @@ output, so the script can be changed:
 3. SQL AG nodes not reachable (mdev SRV-02, SRV-06)            [HIGH before LIVE]
 ------------------------------------------------------------------------------
 The SQL connection over TCP timed out (11 s), then fell back to named
-pipes and got "Access is denied".
+pipes and got "Access is denied". Still the same in the 2.5.0 run.-06 also: cluster node "Unknown (There are no more endpoints available the endpoint mapper)" - RPC to its cluster service is blocked.
 
   [ ] Test-NetConnection SERVER -Port 1433
   [ ] If SQL listens on another port: note it (the CSV sqlinstance column
@@ -87,10 +98,11 @@ pipes and got "Access is denied".
 ------------------------------------------------------------------------------
 4. Failover Clustering module on the admin host                [HIGH before LIVE]
 ------------------------------------------------------------------------------
-Missing - a LIVE run with SQL_AG waves refuses to start without it.
+DONE on the admin host of the mdev run (2.5.0 log: module loaded, v2.0).
 Needed on EVERY admin host that runs SQL_AG waves.
 
-  [ ] Install-WindowsFeature RSAT-Clustering-PowerShell
+  [x] Install-WindowsFeature RSAT-Clustering-PowerShell (mdev admin host)
+  [ ] Same on any other admin host that runs SQL_AG waves
 
 
 ------------------------------------------------------------------------------
