@@ -70,7 +70,7 @@
     Also shows which reference servers were read.
 
 .NOTES
-    Version 1.3.0. Windows PowerShell 5.1.
+    Version 1.4.0. Windows PowerShell 5.1.
     Needs: read access to the SCCM SMS Provider (WMI/DCOM to SiteServer),
     and the same remote registry access (TCP 445) to servers that
     Staged-Reboot.ps1 needs. Run it as the same admin account.
@@ -157,9 +157,19 @@ function Get-RemoteBuild {
 
 function Invoke-Wql {
     param([string]$Namespace, [string]$Query)
-    # MS_409 = English: localized properties (LocalizedDisplayName) come back
-    # in English whatever the regional settings of the server or user are.
-    Get-WmiObject -ComputerName $SiteServer -Namespace $Namespace -Query $Query -Locale 'MS_409' -ErrorAction Stop
+    # The SMS Provider returns localized properties (LocalizedDisplayName) in the
+    # language named by the "LocaleID" context value - not the WMI connection
+    # locale. Without it a server with Hebrew regional settings gets Hebrew
+    # titles. Get-WmiObject cannot pass a context, so use the .NET searcher.
+    # MS\409 = English (United States).
+    $Scope = New-Object Management.ManagementScope("\\$SiteServer\$Namespace")
+    $Scope.Connect()
+    $Context = New-Object Management.ManagementNamedValueCollection
+    $Context.Add('LocaleID', 'MS\409')
+    $Options = New-Object Management.EnumerationOptions
+    $Options.Context = $Context
+    $Searcher = New-Object Management.ManagementObjectSearcher($Scope, (New-Object Management.ObjectQuery($Query)), $Options)
+    try { foreach ($Item in $Searcher.Get()) { $Item } } finally { $Searcher.Dispose() }
 }
 
 # Dot-sourced (for testing the functions): stop here.
@@ -170,7 +180,7 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 # ---------------------------------------------------------------------------
 try {
     if (-not $SiteCode) {
-        $Loc = Get-WmiObject -ComputerName $SiteServer -Namespace 'root\sms' -Class SMS_ProviderLocation -Locale 'MS_409' -ErrorAction Stop |
+        $Loc = Get-WmiObject -ComputerName $SiteServer -Namespace 'root\sms' -Class SMS_ProviderLocation -ErrorAction Stop |
             Where-Object { $_.ProviderForLocalSite } | Select-Object -First 1
         if (-not $Loc) { throw 'No SMS Provider for the local site found on that server. Pass -SiteCode.' }
         $SiteCode = $Loc.SiteCode
@@ -193,6 +203,9 @@ try {
             Write-Host "  Newest titles SCCM returned:"
             $Every | Sort-Object { $_.DatePosted } -Descending | Select-Object -First 5 |
                 ForEach-Object { Write-Host "    KB$($_.ArticleID)  $($_.LocalizedDisplayName)" }
+            if (@($Every | Where-Object { $_.LocalizedDisplayName -match '[^\x00-\x7F]' }).Count -gt 0) {
+                Write-Host "  SCCM returned titles in another language although English was asked for (LocaleID MS\409)." -ForegroundColor Yellow
+            }
         }
         $AllCu = @($Every | Where-Object { $_.LocalizedDisplayName -like '*Cumulative Update*' })
     }

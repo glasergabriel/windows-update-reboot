@@ -584,7 +584,9 @@ Server always "Skipped (no reboot required)" with NeedsReboot Unknown
          expected_builds.csv from SCCM. 1.1.0: diagnostics, -IncludeNotDeployed.
          1.2.0: build taken from the update title when the title has it.
          1.3.0: English locale for SCCM queries; when the title query finds
-         nothing, all updates are read and the reason is printed. Default folder C:\Scripts\stage-reboot.
+         nothing, all updates are read and the reason is printed.
+         1.4.0: English titles asked for with the SCCM LocaleID context (MS\409);
+         the ITA site returned Hebrew titles before. Default folder C:\Scripts\stage-reboot.
          Cleanup: while waiting for a reboot only the boot time is checked
          (no registry reads against a server that is still starting); one
          remote registry connection per status check; ntoskrnl.exe read
