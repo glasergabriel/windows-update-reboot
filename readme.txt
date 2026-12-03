@@ -64,6 +64,7 @@ reboots every server in the CSV.
                              The .99999 values are PLACEHOLDERS: replace
                              them every month. Left unchanged, every server
                              is reported BEHIND.
+  Update-ExpectedBuilds.ps1  Writes expected_builds.csv from SCCM (7a).
   readme.txt                 This file.
 
 Full built-in help:
@@ -304,12 +305,36 @@ The build is compared with a baseline for that Windows version:
       Windows Server 2022,20348.xxxx
       Windows Server 2025,26100.xxxx
 
-    Where to find the number: the title of the month's cumulative update
+    Easiest: let Update-ExpectedBuilds.ps1 write it from SCCM (below).
+    By hand: the title of the month's cumulative update
     KB article says "(OS Build 20348.xxxx)"; or the build of a server you
     already updated (winver). The "os" column is only a label - servers
     are matched by the build number before the dot. "10.0." in front is
     allowed. A Windows version that appears in the run but not in the file
     is reported as NO BASELINE.
+
+  Writing the file from SCCM: Update-ExpectedBuilds.ps1
+    Run it after the month's cumulative updates are deployed in SCCM and
+    installed on at least a few servers of each Windows version:
+
+      C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server> -NoWrite
+      C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server>
+
+    Per Windows version it takes the newest DEPLOYED cumulative update in
+    SCCM (Preview / Dynamic / .NET skipped), asks SCCM which servers report
+    it installed, and reads the real build from 3 of them (-SampleSize)
+    over the remote registry. The build most of them have wins (tie: the
+    lower one). SCCM itself has no build numbers, that is why it reads
+    servers. Extra columns kb,released are written for people; this
+    script ignores them.
+    A version it cannot confirm is left OUT of the file (fail-safe: its
+    servers show NO BASELINE instead of passing against an old build).
+    The old file is kept as expected_builds.csv.bak. Console only, no log
+    file; server names only with -Verbose.
+    Exit codes: 0 OK, 1 nothing confirmed (file unchanged), 2 SCCM not
+    reachable (file unchanged), 3 written but a version is missing.
+    Needs: read access to the SCCM SMS Provider (WMI) and the same remote
+    registry access to servers as this script. Server 2012 R2 not covered.
 
   Without the file
     Each server is compared with the newest build of the same Windows
@@ -538,7 +563,9 @@ Server always "Skipped (no reboot required)" with NeedsReboot Unknown
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
-  2.2.1  Cleanup: while waiting for a reboot only the boot time is checked
+  2.2.1  New companion script Update-ExpectedBuilds.ps1 (1.0.0): writes
+         expected_builds.csv from SCCM. Default folder C:\Scripts\stage-reboot.
+         Cleanup: while waiting for a reboot only the boot time is checked
          (no registry reads against a server that is still starting); one
          remote registry connection per status check; ntoskrnl.exe read
          only as fallback; one rule for IP addresses and short/full names;

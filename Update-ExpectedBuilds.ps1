@@ -1,0 +1,260 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Writes expected_builds.csv for Staged-Reboot.ps1 from SCCM.
+
+.DESCRIPTION
+    For each Windows Server version (2016, 2019, 2022, 2025) the script:
+      1. Asks the SCCM SMS Provider for the newest DEPLOYED cumulative update
+         for that version (Preview, Dynamic and .NET updates are skipped).
+      2. Asks SCCM which computers report that update as installed.
+      3. Reads the real build (CurrentBuildNumber.UBR) from up to -SampleSize
+         of those computers over the remote registry - the same way
+         Staged-Reboot.ps1 reads it after a reboot.
+      4. Writes the most common build per version to -OutputPath.
+
+    SCCM does not store the build number of an update, so step 3 is how the
+    KB number is turned into a build number without internet access.
+
+    Fail-safe: a version whose build cannot be confirmed is left OUT of the
+    file. Staged-Reboot.ps1 then reports those servers as NO BASELINE
+    instead of passing them against an old build.
+
+    The previous file is kept as <OutputPath>.bak.
+    Output is console only (no log file). Computer names are shown only
+    with -Verbose.
+
+    Exit codes:
+      0  File written, every version that has a deployed update was confirmed
+      1  Nothing confirmed - file not changed
+      2  SCCM could not be queried - file not changed
+      3  File written, but at least one version is missing (see the yellow lines)
+
+.PARAMETER SiteServer
+    SCCM server that hosts the SMS Provider (usually the primary site server).
+
+.PARAMETER SiteCode
+    Three-character site code. Found automatically when left out.
+
+.PARAMETER OutputPath
+    File to write. Default C:\Scripts\stage-reboot\expected_builds.csv
+
+.PARAMETER SampleSize
+    How many reference servers to read per Windows version (1-10, default 3).
+    The build most of them report wins; ties go to the LOWER build.
+
+.PARAMETER MaxCandidates
+    How many SCCM-compliant servers to try per version before giving up
+    (default 20). Servers are tried in random order.
+
+.PARAMETER NoWrite
+    Show the result only, do not change the file.
+
+.EXAMPLE
+    .\Update-ExpectedBuilds.ps1 -SiteServer sccm01 -NoWrite
+    Shows what would be written.
+
+.EXAMPLE
+    .\Update-ExpectedBuilds.ps1 -SiteServer sccm01
+    Writes C:\Scripts\stage-reboot\expected_builds.csv
+
+.EXAMPLE
+    .\Update-ExpectedBuilds.ps1 -SiteServer sccm01 -Verbose
+    Also shows which reference servers were read.
+
+.NOTES
+    Version 1.0.0. Windows PowerShell 5.1.
+    Needs: read access to the SCCM SMS Provider (WMI/DCOM to SiteServer),
+    and the same remote registry access (TCP 445) to servers that
+    Staged-Reboot.ps1 needs. Run it as the same admin account.
+    Windows Server 2012 R2 and older are not covered.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$SiteServer,
+
+    [ValidatePattern('^[A-Za-z0-9]{3}$')]
+    [string]$SiteCode,
+
+    [string]$OutputPath = 'C:\Scripts\stage-reboot\expected_builds.csv',
+
+    [ValidateRange(1, 10)]
+    [int]$SampleSize = 3,
+
+    [ValidateRange(1, 200)]
+    [int]$MaxCandidates = 20,
+
+    [switch]$NoWrite
+)
+
+$ErrorActionPreference = 'Continue'
+
+# Windows Server versions covered. Pattern is matched against the SCCM update title.
+# Server 2022 and 2025 CUs are also titled "Microsoft server operating system version 21H2 / 24H2".
+$OsMap = @(
+    [PSCustomObject]@{ Os = 'Windows Server 2016'; Build = 14393; Pattern = 'Windows Server 2016' }
+    [PSCustomObject]@{ Os = 'Windows Server 2019'; Build = 17763; Pattern = 'Windows Server 2019' }
+    [PSCustomObject]@{ Os = 'Windows Server 2022'; Build = 20348; Pattern = 'Windows Server 2022|server operating system,? version 21H2' }
+    [PSCustomObject]@{ Os = 'Windows Server 2025'; Build = 26100; Pattern = 'Windows Server 2025|server operating system,? version 24H2' }
+)
+
+# Returns the build number (e.g. 17763) an update title belongs to, or 0 when
+# the title is not a Windows Server cumulative update we use.
+function Get-TitleBuild {
+    param([string]$Title)
+    if ($Title -notmatch 'Cumulative Update' -or $Title -match 'Preview|\.NET|Dynamic') { return 0 }
+    foreach ($O in $OsMap) { if ($Title -match $O.Pattern) { return $O.Build } }
+    return 0
+}
+
+# Most common value; on a tie the lowest one (fail-safe: never pick a build
+# that only a minority of reference servers have).
+function Select-CommonUbr {
+    param([int[]]$Ubr)
+    $Top = $Ubr | Group-Object |
+        Sort-Object @{ Expression = 'Count'; Descending = $true }, @{ Expression = { [int]$_.Name }; Descending = $false } |
+        Select-Object -First 1
+    return [int]$Top.Name
+}
+
+# Quick TCP 445 check so an offline server does not stall the remote registry call.
+function Test-Smb {
+    param([string]$Name, [int]$TimeoutMs = 1500)
+    $Client = New-Object Net.Sockets.TcpClient
+    try {
+        $Async = $Client.BeginConnect($Name, 445, $null, $null)
+        return ($Async.AsyncWaitHandle.WaitOne($TimeoutMs) -and $Client.Connected)
+    } catch { return $false } finally { $Client.Close() }
+}
+
+# Reads CurrentBuildNumber and UBR over the remote registry. $null on failure.
+function Get-RemoteBuild {
+    param([string]$Name)
+    $Hklm = $null; $Key = $null
+    try {
+        $Hklm = [Microsoft.Win32.RegistryKey]::OpenRemoteBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $Name)
+        $Key  = $Hklm.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion')
+        if (-not $Key) { return $null }
+        return [PSCustomObject]@{ Build = [int]$Key.GetValue('CurrentBuildNumber'); Ubr = [int]$Key.GetValue('UBR') }
+    } catch {
+        Write-Verbose "  $Name : registry read failed: $($_.Exception.Message)"
+        return $null
+    } finally {
+        if ($Key)  { $Key.Close() }
+        if ($Hklm) { $Hklm.Close() }
+    }
+}
+
+function Invoke-Wql {
+    param([string]$Namespace, [string]$Query)
+    Get-WmiObject -ComputerName $SiteServer -Namespace $Namespace -Query $Query -ErrorAction Stop
+}
+
+# Dot-sourced (for testing the functions): stop here.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+# ---------------------------------------------------------------------------
+# 1. Connect to SCCM and get the deployed cumulative updates
+# ---------------------------------------------------------------------------
+try {
+    if (-not $SiteCode) {
+        $Loc = Get-WmiObject -ComputerName $SiteServer -Namespace 'root\sms' -Class SMS_ProviderLocation -ErrorAction Stop |
+            Where-Object { $_.ProviderForLocalSite } | Select-Object -First 1
+        if (-not $Loc) { throw 'No SMS Provider for the local site found on that server. Pass -SiteCode.' }
+        $SiteCode = $Loc.SiteCode
+    }
+    $Ns = "root\sms\site_$SiteCode"
+    Write-Host "SCCM site $SiteCode - reading deployed cumulative updates..."
+    $Updates = @(Invoke-Wql $Ns "SELECT CI_ID, ArticleID, LocalizedDisplayName, DatePosted FROM SMS_SoftwareUpdate WHERE IsDeployed = 1 AND IsExpired = 0 AND LocalizedDisplayName LIKE '%Cumulative Update%'")
+} catch {
+    Write-Host "ERROR: SCCM query failed: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "Nothing was changed."
+    exit 2
+}
+
+# ---------------------------------------------------------------------------
+# 2. Per Windows version: newest deployed CU -> compliant servers -> real build
+# ---------------------------------------------------------------------------
+$Rows    = @()
+$Missing = @()
+foreach ($O in $OsMap) {
+    $Cu = $Updates | Where-Object { (Get-TitleBuild $_.LocalizedDisplayName) -eq $O.Build } |
+        Sort-Object { $_.DatePosted } -Descending | Select-Object -First 1   # WMI datetime strings sort correctly as text
+    if (-not $Cu) {
+        Write-Host "  $($O.Os): no deployed cumulative update in SCCM - not in the file"
+        continue
+    }
+    $Kb     = "KB$($Cu.ArticleID)"
+    $Posted = ([Management.ManagementDateTimeConverter]::ToDateTime($Cu.DatePosted)).ToString('yyyy-MM-dd')
+    Write-Verbose "  $($O.Os): $($Cu.LocalizedDisplayName)"
+
+    # Computers that report this update as installed (Status 3).
+    try {
+        $Clients = @(Invoke-Wql $Ns ("SELECT SMS_R_System.Name, SMS_R_System.ResourceNames FROM SMS_R_System " +
+            "INNER JOIN SMS_UpdateComplianceStatus ON SMS_UpdateComplianceStatus.MachineID = SMS_R_System.ResourceID " +
+            "WHERE SMS_UpdateComplianceStatus.CI_ID = $($Cu.CI_ID) AND SMS_UpdateComplianceStatus.Status = 3"))
+    } catch {
+        Write-Host "  $($O.Os): $Kb - SCCM compliance query failed ($($_.Exception.Message)) - left OUT of the file" -ForegroundColor Yellow
+        $Missing += $O.Os
+        continue
+    }
+    $Names = @($Clients | ForEach-Object {
+            $R = if ($_.SMS_R_System) { $_.SMS_R_System } else { $_ }   # joined queries nest the class
+            if ($R.ResourceNames) { @($R.ResourceNames)[0] } else { $R.Name }
+        } | Where-Object { $_ } | Select-Object -Unique)
+    if ($Names.Count -gt 0) { $Names = @($Names | Get-Random -Count ([Math]::Min($MaxCandidates, $Names.Count))) }
+
+    $Ubrs = @()
+    foreach ($N in $Names) {
+        if ($Ubrs.Count -ge $SampleSize) { break }
+        if (-not (Test-Smb $N)) { Write-Verbose "  $N : port 445 not reachable"; continue }
+        $B = Get-RemoteBuild $N
+        if ($null -eq $B) { continue }
+        if ($B.Build -ne $O.Build -or $B.Ubr -le 0) { Write-Verbose "  $N : reports $($B.Build).$($B.Ubr), not $($O.Os) - ignored"; continue }
+        Write-Verbose "  $N : $($B.Build).$($B.Ubr)"
+        $Ubrs += $B.Ubr
+    }
+
+    if ($Ubrs.Count -eq 0) {
+        Write-Host "  $($O.Os): $Kb ($Posted) - $($Names.Count) servers have it in SCCM, none readable - left OUT of the file" -ForegroundColor Yellow
+        $Missing += $O.Os
+        continue
+    }
+    $Ubr   = Select-CommonUbr $Ubrs
+    $Agree = @($Ubrs | Where-Object { $_ -eq $Ubr }).Count
+    $Color = if ($Agree -eq $Ubrs.Count) { 'Green' } else { 'Yellow' }
+    Write-Host ("  {0}: {1} ({2}) -> 10.0.{3}.{4}  ({5} of {6} reference servers agree; seen: {7})" -f
+        $O.Os, $Kb, $Posted, $O.Build, $Ubr, $Agree, $Ubrs.Count, (($Ubrs | Sort-Object -Unique) -join ', ')) -ForegroundColor $Color
+    $Rows += [PSCustomObject]@{ os = $O.Os; build = "$($O.Build).$Ubr"; kb = $Kb; released = $Posted }
+}
+
+# ---------------------------------------------------------------------------
+# 3. Write the file (os,build are what Staged-Reboot.ps1 reads; kb,released are for people)
+# ---------------------------------------------------------------------------
+if ($Rows.Count -eq 0) {
+    Write-Host "No build confirmed - $OutputPath not changed." -ForegroundColor Red
+    exit 1
+}
+$Lines = @('os,build,kb,released') + @($Rows | ForEach-Object { "$($_.os),$($_.build),$($_.kb),$($_.released)" })
+
+if ($NoWrite) {
+    Write-Host "`n-NoWrite: $OutputPath not changed. It would contain:"
+    $Lines | ForEach-Object { Write-Host "  $_" }
+} else {
+    $Dir = Split-Path -Parent $OutputPath
+    if ($Dir -and -not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Force -Path $Dir | Out-Null }
+    $Backup = ''
+    if (Test-Path -LiteralPath $OutputPath) {
+        Copy-Item -LiteralPath $OutputPath -Destination "$OutputPath.bak" -Force
+        $Backup = " Previous file: $OutputPath.bak"
+    }
+    [IO.File]::WriteAllLines($OutputPath, [string[]]$Lines, (New-Object Text.ASCIIEncoding))
+    Write-Host "`nWrote $OutputPath ($($Rows.Count) versions).$Backup"
+}
+
+if ($Missing.Count -gt 0) {
+    Write-Host "MISSING: $($Missing -join ', ') - servers of these versions will show NO BASELINE in Staged-Reboot.ps1." -ForegroundColor Yellow
+    exit 3
+}
+exit 0
