@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.6.3   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.6.4   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -182,7 +182,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.6.3'
+$ScriptVersion = '2.6.4'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -2159,19 +2159,14 @@ try {
     # confirmed by typing REBOOT (or -Force for unattended runs).
     # ------------------------------------------------------------------------------
     $Ctx.Stage = 'PLAN'
-    # Console view: one header line per wave (in run order), then its servers
-    # in aligned columns ("SRV-14  NAME"), sized to the console width. Names
-    # are shown without -DomainSuffix when they end with it.
-    $ConsoleWidth = 120
-    try { $ConsoleWidth = [Math]::Max(60, $Host.UI.RawUI.WindowSize.Width) } catch {}
+    # Console view: one header line per wave (in run order), then one line per
+    # server ("SRV-14  NAME"). Names are shown without -DomainSuffix when they
+    # end with it.
     $ShowName = {
         param([string]$Name)
         if ($DomainSuffix -and $Name.EndsWith($DomainSuffix, [StringComparison]::OrdinalIgnoreCase)) { $Name.Substring(0, $Name.Length - $DomainSuffix.Length) } else { $Name }
     }
-    # One column width for all waves, so the columns line up across waves
-    $CellWidth = 3 + (@($State.Keys | ForEach-Object { 8 + (& $ShowName $_).Length }) | Measure-Object -Maximum).Maximum
-    $PerLine   = [Math]::Max(1, [Math]::Floor(($ConsoleWidth - 8) / $CellWidth))
-    $Rule = '  ' + ('-' * [Math]::Min(76, $ConsoleWidth - 4))
+    $Rule = '  ' + ('-' * 60)
     Write-Host ""
     Write-Host "  PLAN  $($State.Count) servers in $($SortedWaves.Count) waves, in this order$(if ($DomainSuffix) { "  (names without $DomainSuffix)" })"
     Write-Host $Rule
@@ -2184,11 +2179,7 @@ try {
         $Members = @($WaveGroups[$W])
         $Color   = if ($Tag) { 'Yellow' } else { 'White' }
         Write-Host ("  {0,2}. {1}  ({2} server{3}){4}" -f $WaveNo, $W, $Members.Count, $(if ($Members.Count -ne 1) { 's' }), $Tag) -ForegroundColor $Color
-        $Cells = @($Members | ForEach-Object { "{0,-7} {1}" -f $State[$_].Alias, (& $ShowName $_) })
-        for ($i = 0; $i -lt $Cells.Count; $i += $PerLine) {
-            $Last = [Math]::Min($i + $PerLine, $Cells.Count) - 1
-            Write-Host ('      ' + (($Cells[$i..$Last] | ForEach-Object { $_.PadRight($CellWidth) }) -join '').TrimEnd())
-        }
+        foreach ($M in $Members) { Write-Host ("      {0,-7} {1}" -f $State[$M].Alias, (& $ShowName $M)) }
         Write-Log "Plan: wave '$W'$Tag -> $($WaveGroups[$W] -join ', ')" 'DEBUG' -Code 'plan.wave'
     }
     Write-Host $Rule

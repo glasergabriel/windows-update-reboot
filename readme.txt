@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.6.3
+ Staged-Reboot.ps1  -  version 2.6.4
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -632,6 +632,7 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.6.4  Plan view: one server per line under its wave.
   2.6.3  Plan view at start: one numbered line per wave, then its servers
          in aligned columns (alias + name without -DomainSuffix).
   2.6.2  Build check keeps client and server Windows apart: a Windows 11
