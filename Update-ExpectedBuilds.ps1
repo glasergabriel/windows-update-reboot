@@ -70,7 +70,7 @@
     Also shows which reference servers were read.
 
 .NOTES
-    Version 1.2.0. Windows PowerShell 5.1.
+    Version 1.3.0. Windows PowerShell 5.1.
     Needs: read access to the SCCM SMS Provider (WMI/DCOM to SiteServer),
     and the same remote registry access (TCP 445) to servers that
     Staged-Reboot.ps1 needs. Run it as the same admin account.
@@ -157,7 +157,9 @@ function Get-RemoteBuild {
 
 function Invoke-Wql {
     param([string]$Namespace, [string]$Query)
-    Get-WmiObject -ComputerName $SiteServer -Namespace $Namespace -Query $Query -ErrorAction Stop
+    # MS_409 = English: localized properties (LocalizedDisplayName) come back
+    # in English whatever the regional settings of the server or user are.
+    Get-WmiObject -ComputerName $SiteServer -Namespace $Namespace -Query $Query -Locale 'MS_409' -ErrorAction Stop
 }
 
 # Dot-sourced (for testing the functions): stop here.
@@ -168,7 +170,7 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 # ---------------------------------------------------------------------------
 try {
     if (-not $SiteCode) {
-        $Loc = Get-WmiObject -ComputerName $SiteServer -Namespace 'root\sms' -Class SMS_ProviderLocation -ErrorAction Stop |
+        $Loc = Get-WmiObject -ComputerName $SiteServer -Namespace 'root\sms' -Class SMS_ProviderLocation -Locale 'MS_409' -ErrorAction Stop |
             Where-Object { $_.ProviderForLocalSite } | Select-Object -First 1
         if (-not $Loc) { throw 'No SMS Provider for the local site found on that server. Pass -SiteCode.' }
         $SiteCode = $Loc.SiteCode
@@ -176,7 +178,24 @@ try {
     $Ns = "root\sms\site_$SiteCode"
     Write-Host "SCCM site $SiteCode - reading cumulative updates..."
     # All CUs, deployed or not, so the output can say WHY a version has no build.
-    $AllCu = @(Invoke-Wql $Ns "SELECT CI_ID, ArticleID, LocalizedDisplayName, DatePosted, IsDeployed, IsExpired FROM SMS_SoftwareUpdate WHERE LocalizedDisplayName LIKE '%Cumulative Update%'")
+    $Cols  = 'CI_ID, ArticleID, LocalizedDisplayName, DatePosted, IsDeployed, IsExpired'
+    $AllCu = @(Invoke-Wql $Ns "SELECT $Cols FROM SMS_SoftwareUpdate WHERE LocalizedDisplayName LIKE '%Cumulative Update%'")
+    if ($AllCu.Count -eq 0) {
+        # The title filter found nothing. Read every update and filter here instead,
+        # and say what SCCM returned, so the cause is visible.
+        Write-Host "  The title query returned nothing - reading all software updates instead (can take a minute)..." -ForegroundColor Yellow
+        $Every = @(Invoke-Wql $Ns "SELECT $Cols FROM SMS_SoftwareUpdate")
+        $NoTitle = @($Every | Where-Object { -not $_.LocalizedDisplayName }).Count
+        Write-Host "  SCCM returned $($Every.Count) software updates in total, $NoTitle of them without a title."
+        if ($Every.Count -eq 0) {
+            Write-Host "  This account sees NO software updates in SCCM. Check its SCCM security role and scopes (account: $env:USERDOMAIN\$env:USERNAME)." -ForegroundColor Yellow
+        } else {
+            Write-Host "  Newest titles SCCM returned:"
+            $Every | Sort-Object { $_.DatePosted } -Descending | Select-Object -First 5 |
+                ForEach-Object { Write-Host "    KB$($_.ArticleID)  $($_.LocalizedDisplayName)" }
+        }
+        $AllCu = @($Every | Where-Object { $_.LocalizedDisplayName -like '*Cumulative Update*' })
+    }
 } catch {
     Write-Host "ERROR: SCCM query failed: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host "Nothing was changed."
