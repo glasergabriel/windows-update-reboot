@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.4.1
+ Staged-Reboot.ps1  -  version 2.5.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -92,6 +92,16 @@ Network from the admin host to every target
     disabled the same values are read through Invoke-Command (source
     "WinRM" in the debug log). The account must be allowed to remote in
     (local Administrators, or Remote Management Users).
+    Targets in a domain reached over an EXTERNAL trust: Kerberos does not
+    work there, and WinRM falls back to NTLM only for names in this host's
+    WinRM TrustedHosts list. At start the script adds "*<DomainSuffix>"
+    to that list once (persistent, on the admin host only - also in a dry
+    run; nothing changes on any target). Kerberos is still tried first.
+    Trade-off: with the NTLM fallback the target is not mutually
+    authenticated. Needs the WinRM service running on the admin host; if
+    the list cannot be set, a WARN line says so. To see or undo it:
+      Get-Item WSMan:\localhost\Client\TrustedHosts
+      Set-Item WSMan:\localhost\Client\TrustedHosts -Value '<previous list>' -Force
     If both fail, the pending flag is "Unknown": the server is skipped as
     "Skipped (reboot state unknown)" (counts as ATTENTION REQUIRED) unless
     -RebootAll is used, and the build is taken from the ntoskrnl.exe file
@@ -604,6 +614,9 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.5.0  At start, "*<DomainSuffix>" is added to the admin host's WinRM
+         TrustedHosts (once), so WinRM can fall back to NTLM for targets in
+         a domain reached over an external trust.
   2.4.1  "BEHIND - reboot pending" only when an update is really waiting
          for the reboot (CBS RebootPending / WU RebootRequired / WinSxS
          marker). PendingFileRenameOperations alone is now "BEHIND -

@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.4.1   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.5.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -180,7 +180,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.4.1'
+$ScriptVersion = '2.5.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -2020,6 +2020,30 @@ try {
                 Stop-Run "SQL_AG waves need the FailoverClusters PowerShell module (RSAT: Failover Clustering Tools) on this host. Aborted - nothing was changed."
             }
             Write-Log "FailoverClusters module not found - cluster steps cannot be simulated, and a LIVE run will refuse to start." 'WARN'
+        }
+    }
+
+    # --- WinRM to a domain without Kerberos (e.g. reached over an external trust) ---
+    # Targets with Remote Registry disabled are read through WinRM. Kerberos does
+    # not work across an external trust, and WinRM falls back to NTLM only for
+    # names in this host's TrustedHosts list. So "*<DomainSuffix>" is added once
+    # (persistent, on THIS host only - nothing changes on any target, also in a
+    # dry run). Kerberos is still tried first; with the NTLM fallback the target
+    # is not mutually authenticated. The previous list is not logged (it may
+    # hold names the sanitizer does not know).
+    if ($DomainSuffix) {
+        $TrustPattern = "*$DomainSuffix"
+        try {
+            $TrustedNow = "$((Get-Item -Path WSMan:\localhost\Client\TrustedHosts -ErrorAction Stop).Value)"
+            $TrustedSet = @($TrustedNow -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            if ($TrustedSet -contains '*' -or $TrustedSet -contains $TrustPattern) {
+                Write-Log "WinRM TrustedHosts already covers $TrustPattern." 'DEBUG' -Code 'prereq.winrm.trusted'
+            } else {
+                Set-Item -Path WSMan:\localhost\Client\TrustedHosts -Value $TrustPattern -Concatenate -Force -ErrorAction Stop
+                Write-Log "WinRM TrustedHosts on this host: added '$TrustPattern' ($($TrustedSet.Count) entr$(if ($TrustedSet.Count -eq 1) { 'y' } else { 'ies' }) before) - NTLM fallback for targets whose domain has no Kerberos trust." 'WARN' -Code 'prereq.winrm.trusted.added'
+            }
+        } catch {
+            Write-Log "WinRM TrustedHosts could not be checked or set: $((Get-InnermostMessage $_.Exception).TrimEnd('.')). Targets without Remote Registry may end up 'reboot state unknown'." 'WARN' -Code 'prereq.winrm.trusted.error'
         }
     }
 

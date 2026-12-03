@@ -28,10 +28,18 @@ not fall back to NTLM unless the target is in the client's TrustedHosts.
   [ ] Confirm Kerberos is the problem (error 0x7 = principal unknown):
         klist get WSMAN/SERVER.FQDN
   [ ] Check -DomainSuffix is the servers' real AD DNS domain (not an alias)
-  OPEN: pick a fix. The trust stays as it is (no forest trust), and the
-  PDQ server is in msite too, so it has the same problem as the current
-  admin host.
-  [ ] Choose one:
+  DECIDED (2.5.0): the script itself adds "*<DomainSuffix>" to the admin
+  host's WinRM TrustedHosts at start (option a below, automated). The
+  trust stays as it is; the PDQ server is in msite too, so no help there.
+  [ ] Copy Staged-Reboot.ps1 2.5.0 to the admin host
+  [ ] WinRM service running on the admin host:  Get-Service WinRM
+  [ ] Dry run of mdev_waves.csv with -LogLevel Debug. Expect the WARN
+      line "WinRM TrustedHosts on this host: added ..." the first time,
+      then build_source WinRM on the 13 servers and no
+      "reboot state unknown"
+  [ ] If WinRM still fails: send the debug log (winrm_error field)
+
+  Options that were considered:
       a) Admin host only: allow NTLM for mdev in WinRM TrustedHosts
          (trade-off: the server is not mutually authenticated):
            Get-Item WSMan:\localhost\Client\TrustedHosts
