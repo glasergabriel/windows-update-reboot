@@ -1,0 +1,2230 @@
+<#
+.SYNOPSIS
+    Staged, verified reboot of servers in waves, with F5 drain and SQL Always On
+    maintenance support, and detailed SANITIZED debug logging.
+
+.DESCRIPTION
+    SAFE BY DEFAULT: without -Live the script only simulates (DRY-RUN) and
+    changes nothing on any server. A live run needs -Live AND typing REBOOT
+    at the confirmation prompt (or -Force for unattended/scheduled runs).
+
+    Wave types (by wave name in the CSV):
+      * normal          - all servers of the wave rebooted together.
+      * ...F5_Drain...  - one node at a time: health.txt pulled, reboot,
+                          health.txt restored.
+      * ...SQL_AG...    - one node at a time: AG health gate, fail over AGs
+                          this node is primary for, pause + drain the cluster
+                          node, reboot, resume the node, wait until every AG
+                          is HEALTHY again before the next node.
+
+    Output of every run (<RunId> = yyyy-MM-dd_HHmmss):
+      <OutputDir>\StagedReboot_<RunId>\
+        debug_bundle\              SANITIZED - safe to take off the network
+          run.log                  human-readable log (detail per -LogLevel)
+          events.jsonl             the same events, one JSON object per line
+          summary_report.csv       per-server report with timings
+          sanitizer_check.txt      result of the leak check over the files
+        LOCAL_ONLY_real_names\     REAL NAMES - keep it on this host
+          alias_map.csv            alias -> real name (SRV-01 = ...)
+          Reboot_Summary_Report.csv
+      <OutputDir>\StagedReboot_<RunId>_debug_bundle.zip
+        debug_bundle zipped. Only created when the leak check is clean.
+
+    Sanitizing: in the bundle every server, host, cluster node, cluster,
+    cluster role, AG and SQL instance name is replaced by a stable alias
+    (SRV-01, HOST-01, CLU-01, ROLE-01, AG-01, SRV-01\INST-01), IP addresses by
+    <ip4>/<ip6>, the AD domain by <domain>, SIDs by <sid>, the admin host by
+    ADMINHOST and the running account by ACCOUNT. The console shows real names.
+
+.PARAMETER CsvPath
+    MANDATORY. CSV with columns: servername, wave. Optional column:
+    sqlinstance (only for SQL_AG waves when the SQL instance is not the
+    default instance on the server, e.g. SQL01\PROD).
+
+.PARAMETER Live
+    Actually drain, fail over and reboot. Without it: dry run.
+
+.PARAMETER RebootAll
+    Reboot every server in the CSV. Without it, only servers flagged as
+    pending reboot are rebooted.
+
+.PARAMETER Force
+    Skip the interactive REBOOT confirmation (for scheduled tasks). Only has
+    an effect together with -Live.
+
+.PARAMETER ExpectedBuildsPath
+    Optional CSV with the OS build every Windows version must have after this
+    month's updates. Columns: os, build. Example rows:
+        Windows Server 2019,17763.6414
+        Windows Server 2022,20348.2762
+    "build" is CurrentBuild.UBR as winver shows it (10.0. prefix optional);
+    the os column is only a label - servers are matched by build number.
+    A server below its expected build is reported BEHIND. Without this file
+    every server is compared with the newest build of the same Windows
+    version found in this run (catches servers left behind, but not a month
+    where all of them missed the update).
+
+.PARAMETER LogLevel
+    Detail written to the debug bundle (the console always shows Info):
+      Info  - same lines as the console
+      Debug - + every step with timings, server/SQL/cluster diagnostics,
+              event log extracts, full exception details
+      Trace - + every poll, every SQL query and result row (default)
+
+.NOTES
+    Exit codes: 0 success | 1 aborted before any change (not confirmed,
+    prerequisites missing) | 2 unexpected fatal error | 3 finished but
+    ATTENTION REQUIRED (see the summary).
+
+    SQL_AG waves additionally need, on the host running this script:
+      * FailoverClusters PowerShell module (RSAT: Failover Clustering Tools)
+      * Network: TCP 1433 (or the instance port; UDP 1434 for named
+        instances) and RPC (TCP 135 + dynamic ports) to the SQL nodes
+    and for the account running it:
+      * Cluster: full control on the cluster (local Administrators on the
+        nodes have it by default)
+      * SQL (on EVERY replica, no sysadmin needed):
+          GRANT VIEW SERVER STATE TO [DOMAIN\account];
+          GRANT VIEW ANY DEFINITION TO [DOMAIN\account];
+          GRANT ALTER ANY AVAILABILITY GROUP TO [DOMAIN\account];
+            (or per AG: GRANT ALTER ON AVAILABILITY GROUP::[AGName] TO ...)
+
+.EXAMPLE
+    .\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv
+    Dry run. Nothing is changed (SQL and cluster state is read and the
+    planned failovers are logged).
+
+.EXAMPLE
+    .\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live -RebootAll
+    Live run, reboots every server. Asks you to type REBOOT first.
+
+.EXAMPLE
+    .\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live
+    Live run, only servers with a pending reboot. Asks you to type REBOOT first.
+
+.EXAMPLE
+    powershell.exe -NoProfile -File C:\Scripts\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live -RebootAll -Force
+    Unattended live run (scheduled task). No prompt.
+#>
+#Requires -Version 5.1
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true, HelpMessage = 'Path to the waves CSV (columns: servername, wave [, sqlinstance])')]
+    [ValidateScript({ if (Test-Path -LiteralPath $_ -PathType Leaf) { $true } else { throw "CSV file not found: $_" } })]
+    [string]$CsvPath,
+
+    [switch]$Live,
+    [switch]$RebootAll,
+    [switch]$Force,
+
+    [string]$DomainSuffix = '.msite.ad.mehes.gov.il',              # leading dot optional
+    [string]$OutputDir = 'C:\Scripts',
+    [string]$F5HealthRelPath = 'C$\inetpub\wwwroot\health.txt',   # path under \\<server>\
+
+    [ValidateRange(5, 240)]  [int]$RebootTimeoutMinutes   = 30,   # max wait for a wave (or one serial node) to come back rebooted
+    [ValidateRange(0, 3600)] [int]$F5DrainSeconds         = 450,  # wait after pulling health.txt before rebooting the node
+    [ValidateRange(0, 600)]  [int]$F5MonitorSettleSeconds = 60,   # wait after restoring health.txt before the next node
+    [ValidateRange(5, 480)]  [int]$SqlSyncTimeoutMinutes  = 30,   # max wait for all AGs to be HEALTHY after a SQL node returns
+
+    # Optional CSV with the build every OS must reach this month (columns: os, build - e.g. Windows Server 2022,20348.2762).
+    # Without it every server is compared with the newest build of the same OS seen in this run.
+    [ValidateScript({ if (Test-Path -LiteralPath $_ -PathType Leaf) { $true } else { throw "Expected builds file not found: $_" } })]
+    [string]$ExpectedBuildsPath,
+
+    [ValidateSet('Info', 'Debug', 'Trace')] [string]$LogLevel = 'Trace'
+)
+
+# ==============================================================================
+# PRODUCTION Staged Reboot & Verification Script for Target Servers
+# - Stage 1: Pre-Check (baseline build, pending-reboot flags, boot time,
+#            recent boot/shutdown events, SQL AG + cluster state)
+# - Stage 2: Staged Wave Execution (waves from the CSV, natural sort order)
+#            * Normal waves: reboot all servers, then wait until EVERY server
+#              has really rebooted (boot time changed), then next wave.
+#            * "F5_Drain" waves: ONE NODE AT A TIME
+#              drain -> reboot -> confirm reboot -> restore health.txt ->
+#              let the F5 monitor settle -> next node.
+#            * "SQL_AG" waves: ONE NODE AT A TIME
+#              AG health gate (all AGs HEALTHY, other cluster nodes Up) ->
+#              fail over AGs this node is primary for (ALTER AVAILABILITY
+#              GROUP ... FAILOVER on a synchronized secondary) -> pause +
+#              drain the cluster node -> reboot -> confirm reboot -> resume
+#              the cluster node (no failback) -> wait until all AGs HEALTHY
+#              -> next node. Any SQL problem aborts the run so no second
+#              SQL node is touched while something is degraded.
+# - Stage 3: Post-Check & CSV report (always runs, even if Stage 2 aborted)
+#            + build check: OS build (CurrentBuild.UBR) of every server vs the
+#              expected builds file (-ExpectedBuildsPath) or, without it, the
+#              newest build of the same Windows version in this run
+#              -> OK / BEHIND (BEHIND = ATTENTION REQUIRED)
+# - Stage 4: Console / log summary
+# - Final  : alias map, sanitizer leak check, debug bundle zip (always runs)
+#
+# Requirements on the targets:
+# - Admin share (C$) and IPC$ reachable over TCP 445 with the caller's Kerberos SSO
+# - Remote Registry service running (pending-reboot detection only; if it is
+#   unavailable the flag is reported as "Unknown" instead of a false "False")
+# - SQL_AG waves: see Get-Help .\Staged-Reboot.ps1 -Full (NOTES)
+#
+# Keep this file pure ASCII (or save it as UTF-8 with BOM) when editing it:
+# Windows PowerShell 5.1 reads BOM-less files as ANSI.
+# ==============================================================================
+$ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must not throw in 5.1
+$ProgressPreference    = "SilentlyContinue"
+$ConfirmPreference     = "None"
+
+$ScriptVersion = '2.2.1'
+
+# >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
+$DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
+$ForceRebootAll = [bool]$RebootAll     # no -RebootAll = only servers flagged as pending reboot
+$DomainSuffix   = $DomainSuffix.Trim()
+if ($DomainSuffix -and -not $DomainSuffix.StartsWith('.')) { $DomainSuffix = ".$DomainSuffix" }
+$DomainCore     = $DomainSuffix.TrimStart('.')
+
+# Fixed internal settings
+$ShutdownGraceSeconds      = 60        # wait after shutdown before the first poll
+$PollIntervalSeconds       = 15
+$ClockSkewToleranceMinutes = 5         # allowed clock difference between this host and the targets
+$ShutdownReason            = 'p:2:17'  # Planned / Operating System: Hot fix (Shutdown Event Tracker)
+$ShutdownComment           = 'Staged patch reboot (wave controller)'
+$F5WaveTag                 = '*F5_Drain*'
+$SqlWaveTag                = '*SQL_AG*'
+$ClusterModuleOk           = $false    # set after the CSV is loaded, only if SQL_AG waves exist
+$RunCompleted              = $false
+$ExitCode                  = 0
+
+# ------------------------------------------------------------------------------
+# Run folders: everything for one run lives in its own folder
+# ------------------------------------------------------------------------------
+$RunStart  = Get-Date
+$RunWatch  = [System.Diagnostics.Stopwatch]::StartNew()
+$RunId     = $RunStart.ToString('yyyy-MM-dd_HHmmss')
+$OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
+$RunDir    = Join-Path $OutputDir "StagedReboot_$RunId"
+$LocalDir  = Join-Path $RunDir 'LOCAL_ONLY_real_names'
+$BundleDir = Join-Path $RunDir 'debug_bundle'
+$BundleZip = Join-Path $OutputDir "StagedReboot_${RunId}_debug_bundle.zip"
+
+$LogPath          = Join-Path $BundleDir 'run.log'
+$EventPath        = Join-Path $BundleDir 'events.jsonl'
+$BundleReportPath = Join-Path $BundleDir 'summary_report.csv'
+$LeakReportPath   = Join-Path $BundleDir 'sanitizer_check.txt'
+$ReportPath       = Join-Path $LocalDir 'Reboot_Summary_Report.csv'
+$AliasMapPath     = Join-Path $LocalDir 'alias_map.csv'
+
+foreach ($Dir in @($OutputDir, $RunDir, $LocalDir, $BundleDir)) {
+    if (-not (Test-Path -LiteralPath $Dir)) { New-Item -Path $Dir -ItemType Directory -Force | Out-Null }
+}
+$LogEncoding = New-Object System.Text.UTF8Encoding($true)   # BOM once at file creation, so Notepad shows non-ASCII OS messages
+
+# ==============================================================================
+# ALIAS REGISTRY
+# Every real name gets a stable alias. Only aliases reach the debug bundle;
+# the alias -> real name map goes to LOCAL_ONLY_real_names\alias_map.csv.
+# ==============================================================================
+$AliasByName    = @{}                                                # real name (case-insensitive) -> alias
+$AliasRows      = New-Object System.Collections.Generic.List[object] # for alias_map.csv
+$AliasCounter   = @{}                                                # kind -> last number used
+$InstAliases    = @{}                                                # SQL instance name -> INST-nn
+$AliasRegex     = $null
+$AliasDirty     = $false
+$AliasEvaluator = [System.Text.RegularExpressions.MatchEvaluator] { param($M) $AliasByName[$M.Value] }
+
+function New-AliasName {
+    param([string]$Kind)
+    $N = 1 + [int]$AliasCounter[$Kind]
+    $AliasCounter[$Kind] = $N
+    return ('{0}-{1:00}' -f $Kind, $N)
+}
+
+# Registers one exact name. Returns the alias (existing or new).
+function Register-Alias {
+    param([string]$Name, [string]$Kind, [string]$Alias)
+    if (-not $Name) { return $null }
+    $Name = $Name.Trim()
+    if ($Name.Length -lt 2) { return $null }
+    if ($AliasByName.ContainsKey($Name)) { return $AliasByName[$Name] }
+    if (-not $Alias) { $Alias = New-AliasName $Kind }
+    $AliasByName[$Name] = $Alias
+    $AliasRows.Add([PSCustomObject]@{ Alias = $Alias; Kind = $Kind; RealName = $Name })
+    $script:AliasDirty = $true
+    return $Alias
+}
+
+# ------------------------------------------------------------------------------
+# Host name rules (used everywhere a host name is handled)
+# ------------------------------------------------------------------------------
+function Test-IsIpAddress {
+    param([string]$Name)
+    return ($Name -match '^[\d.]+$' -or $Name -match ':')
+}
+
+# Short names get the domain suffix; FQDNs and IP addresses stay as given.
+function ConvertTo-Fqdn {
+    param([string]$Name)
+    if (-not $DomainSuffix -or $Name -like '*.*' -or (Test-IsIpAddress $Name)) { return $Name }
+    return "$Name$DomainSuffix"
+}
+
+function Get-ShortName {
+    param([string]$Name)
+    return ($Name -split '\.')[0]
+}
+
+# Registers a host under its given, short and FQDN form (all -> one alias).
+function Register-HostAlias {
+    param([string]$Name, [string]$Kind = 'HOST', [string]$Alias)
+    if (-not $Name) { return $null }
+    $Name = $Name.Trim().TrimEnd('.')
+    if (Test-IsIpAddress $Name) { return $null }   # IP addresses are pattern-scrubbed
+    $Forms = @($Name, (Get-ShortName $Name), (ConvertTo-Fqdn $Name)) | Select-Object -Unique
+    if (-not $Alias) {
+        foreach ($F in $Forms) { if ($AliasByName.ContainsKey($F)) { $Alias = $AliasByName[$F]; break } }
+    }
+    if (-not $Alias) { $Alias = New-AliasName $Kind }
+    foreach ($F in $Forms) { $null = Register-Alias -Name $F -Kind $Kind -Alias $Alias }
+    return $Alias
+}
+
+# SQL names are HOST or HOST\INSTANCE. Instance names are only replaced in the
+# HOST\INSTANCE form (a bare instance name like "SQL" is too generic).
+function Register-SqlName {
+    param([string]$Name)
+    if (-not $Name) { return }
+    $HostPart, $InstPart = $Name.Trim() -split '\\', 2
+    $HostAlias = Register-HostAlias -Name $HostPart
+    if (-not $InstPart -or -not $HostAlias) { return }
+    if (-not $InstAliases.ContainsKey($InstPart)) {
+        $InstAliases[$InstPart] = if ($InstPart -eq 'MSSQLSERVER') { 'MSSQLSERVER' } else { New-AliasName 'INST' }
+    }
+    foreach ($H in @($HostPart, (Get-ShortName $HostPart), (ConvertTo-Fqdn $HostPart)) | Select-Object -Unique) {
+        $null = Register-Alias -Name "$H\$InstPart" -Kind 'INST' -Alias "$HostAlias\$($InstAliases[$InstPart])"
+    }
+}
+
+function Update-AliasRegex {
+    $Names = @($AliasByName.Keys | Sort-Object -Property Length -Descending | ForEach-Object { [regex]::Escape($_) })
+    if ($Names.Count -gt 0) {
+        # A name only matches as a whole token: letters, digits and '-' may not touch it
+        $Pattern = '(?<![A-Za-z0-9-])(?:' + ($Names -join '|') + ')(?![A-Za-z0-9-])'
+        $script:AliasRegex = New-Object System.Text.RegularExpressions.Regex -ArgumentList $Pattern, ([System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    } else {
+        $script:AliasRegex = $null
+    }
+    $script:AliasDirty = $false
+}
+
+# ------------------------------------------------------------------------------
+# Sanitizer: discovers unknown host names (FQDNs in the domain, UNC hosts),
+# replaces all registered names, then scrubs IPs, SIDs and the domain.
+# ------------------------------------------------------------------------------
+$Ipv4Regex   = New-Object regex '(?<!\d)(?<!\d\.)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\d)(?!\.\d)'
+$Ipv6Regex   = New-Object regex '(?i)(?<![0-9a-f:])(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,7}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?)(?:%[0-9a-z]+)?(?![0-9a-z:])'
+$SidRegex    = New-Object regex 'S-1-5-21(?:-\d+){3,4}'
+$UncRegex    = New-Object regex '\\\\([A-Za-z0-9][A-Za-z0-9.-]*)'
+$FqdnRegex   = $null
+$DomainRegex = $null
+if ($DomainCore) {
+    $FqdnRegex   = New-Object regex ('(?i)(?<![A-Za-z0-9_.-])[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*\.' + [regex]::Escape($DomainCore) + '(?![A-Za-z0-9-])')
+    $DomainRegex = New-Object regex ('(?i)' + [regex]::Escape($DomainCore))
+}
+
+function Protect-Text {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    if ($null -ne $FqdnRegex) {
+        foreach ($M in $FqdnRegex.Matches($Text)) {
+            if (-not $AliasByName.ContainsKey($M.Value)) { $null = Register-HostAlias -Name $M.Value }
+        }
+    }
+    foreach ($M in $UncRegex.Matches($Text)) {
+        $H = $M.Groups[1].Value
+        if (-not (Test-IsIpAddress $H) -and -not $AliasByName.ContainsKey($H)) { $null = Register-HostAlias -Name $H }
+    }
+    if ($script:AliasDirty) { Update-AliasRegex }
+    if ($null -ne $script:AliasRegex) { $Text = $script:AliasRegex.Replace($Text, $AliasEvaluator) }
+    $Text = $Ipv4Regex.Replace($Text, '<ip4>')
+    $Text = $Ipv6Regex.Replace($Text, '<ip6>')
+    $Text = $SidRegex.Replace($Text, '<sid>')
+    if ($null -ne $DomainRegex) { $Text = $DomainRegex.Replace($Text, '<domain>') }
+    return $Text
+}
+
+# Converts any value to JSON-friendly data with every string sanitized.
+function ConvertTo-SafeData {
+    param($Value, [int]$Depth = 0)
+    if ($null -eq $Value -or $Value -is [DBNull]) { return $null }
+    if ($Depth -gt 6) { return (Protect-Text "$Value") }
+    if ($Value -is [string]) { return (Protect-Text $Value) }
+    if ($Value -is [datetime]) { return $Value.ToString('yyyy-MM-dd HH:mm:ss.fff') }
+    if ($Value -is [timespan]) { return [math]::Round($Value.TotalSeconds, 3) }
+    if ($Value -is [bool] -or $Value -is [int] -or $Value -is [long] -or $Value -is [double] -or
+        $Value -is [decimal] -or $Value -is [byte] -or $Value -is [int16] -or $Value -is [single]) { return $Value }
+    if ($Value -is [enum]) { return "$Value" }
+    if ($Value -is [System.Data.DataRow]) {
+        $D = [ordered]@{}
+        foreach ($Col in $Value.Table.Columns) { $D[$Col.ColumnName] = ConvertTo-SafeData $Value[$Col] ($Depth + 1) }
+        return $D
+    }
+    if ($Value -is [System.Collections.IDictionary]) {
+        $D = [ordered]@{}
+        foreach ($K in @($Value.Keys)) { $D[(Protect-Text "$K")] = ConvertTo-SafeData $Value[$K] ($Depth + 1) }
+        return $D
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $L = New-Object System.Collections.Generic.List[object]
+        foreach ($I in $Value) { $L.Add((ConvertTo-SafeData $I ($Depth + 1))) }
+        return , $L.ToArray()
+    }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $D = [ordered]@{}
+        foreach ($P in $Value.PSObject.Properties) { $D[$P.Name] = ConvertTo-SafeData $P.Value ($Depth + 1) }
+        return $D
+    }
+    return (Protect-Text "$Value")
+}
+
+# The admin host and the running account are never written in clear text
+$null = Register-HostAlias -Name $env:COMPUTERNAME -Alias 'ADMINHOST'
+if ($env:USERDOMAIN -and $env:USERNAME) { $null = Register-Alias -Name "$env:USERDOMAIN\$env:USERNAME" -Kind 'ACCOUNT' -Alias 'ACCOUNT' }
+if ($env:USERNAME) { $null = Register-Alias -Name "Users\$env:USERNAME" -Kind 'ACCOUNT' -Alias 'Users\ACCOUNT' }
+if ($env:USERPROFILE) { $null = Register-Alias -Name "Users\$(Split-Path -Path $env:USERPROFILE -Leaf)" -Kind 'ACCOUNT' -Alias 'Users\ACCOUNT' }
+
+# ==============================================================================
+# LOGGING
+# Console: INFO/WARN/ERROR with REAL names (for the operator).
+# Bundle : run.log + events.jsonl, level per -LogLevel, SANITIZED.
+# Write-Host (never Write-Output), so log lines never leak into return values.
+# ==============================================================================
+$LevelRank      = @{ TRACE = 0; DEBUG = 1; INFO = 2; WARN = 3; ERROR = 4 }
+$FileMinRank    = $LevelRank[$LogLevel]
+$Ctx            = @{ Stage = 'INIT'; Wave = ''; Server = '' }   # where we are - added to every file line
+$LogWriteErrors = 0
+
+function Write-Log {
+    param(
+        [string]$Message,
+        [ValidateSet('TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR')][string]$Level = 'INFO',
+        [string]$Code = '',
+        $Data = $null
+    )
+    $Now  = Get-Date
+    $Rank = $LevelRank[$Level]
+    if ($Rank -ge 2) {
+        $Line = "{0} [{1}] {2}" -f $Now.ToString('yyyy-MM-dd HH:mm:ss'), $Level, $Message
+        switch ($Level) {
+            'WARN'  { Write-Host $Line -ForegroundColor Yellow }
+            'ERROR' { Write-Host $Line -ForegroundColor Red }
+            default { Write-Host $Line }
+        }
+    }
+    if ($Rank -lt $FileMinRank) { return }
+    try {
+        $T         = $RunWatch.Elapsed.TotalSeconds
+        $Where     = (@($Ctx.Stage, $Ctx.Wave, $Ctx.Server) | Where-Object { $_ }) -join '/'
+        $SafeMsg   = Protect-Text $Message
+        $SafeWhere = Protect-Text $Where
+        $SafeData  = $null
+        if ($null -ne $Data) { $SafeData = ConvertTo-SafeData $Data }
+
+        $FileLine = '{0} +{1,8:0.0}s {2,-5} [{3}] {4}' -f $Now.ToString('yyyy-MM-dd HH:mm:ss.fff'), $T, $Level, $SafeWhere, $SafeMsg
+        if ($null -ne $SafeData) { $FileLine += ' | ' + (ConvertTo-Json -InputObject $SafeData -Compress -Depth 8) }
+        [System.IO.File]::AppendAllText($LogPath, $FileLine + "`r`n", $LogEncoding)
+
+        $Evt = [ordered]@{
+            ts     = $Now.ToString('o')
+            t      = [math]::Round($T, 3)
+            level  = $Level
+            stage  = $Ctx.Stage
+            wave   = Protect-Text $Ctx.Wave
+            server = Protect-Text $Ctx.Server
+            code   = $Code
+            msg    = $SafeMsg
+            data   = $SafeData
+        }
+        [System.IO.File]::AppendAllText($EventPath, (ConvertTo-Json -InputObject $Evt -Compress -Depth 10) + "`r`n", $LogEncoding)
+    } catch {
+        $script:LogWriteErrors++
+        if ($script:LogWriteErrors -le 3) { Write-Host "  (debug log write failed: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+    }
+}
+
+function New-Stopwatch { return [System.Diagnostics.Stopwatch]::StartNew() }
+
+function Get-InnermostMessage {
+    param($Exception)
+    $E = $Exception
+    while ($null -ne $E -and $null -ne $E.InnerException) { $E = $E.InnerException }
+    if ($null -eq $E) { return '' }
+    return $E.Message
+}
+
+# Everything worth knowing about an error: PowerShell position + stack,
+# exception chain with HRESULTs, SQL error numbers, Win32/socket codes.
+function Get-ErrorDetail {
+    param($Err)
+    $D  = [ordered]@{}
+    $Ex = $Err
+    if ($Err -is [System.Management.Automation.ErrorRecord]) {
+        $Ex = $Err.Exception
+        $D.category = [string]$Err.CategoryInfo.Category
+        $D.error_id = [string]$Err.FullyQualifiedErrorId
+        if ($Err.InvocationInfo -and $Err.InvocationInfo.ScriptLineNumber) {
+            $D.at = 'line {0}: {1}' -f $Err.InvocationInfo.ScriptLineNumber, "$($Err.InvocationInfo.Line)".Trim()
+        }
+        if ($Err.ScriptStackTrace) { $D.stack = [string]$Err.ScriptStackTrace }
+    }
+    $Chain = New-Object System.Collections.Generic.List[object]
+    $Depth = 0
+    while ($null -ne $Ex -and $Depth -lt 8) {
+        $E = [ordered]@{ type = $Ex.GetType().FullName; message = [string]$Ex.Message; hresult = ('0x{0:X8}' -f $Ex.HResult) }
+        if ($Ex -is [System.Data.SqlClient.SqlException]) {
+            $E.sql_number = $Ex.Number
+            $E.sql_class  = [int]$Ex.Class
+            $E.sql_state  = [int]$Ex.State
+            $E.sql_errors = @($Ex.Errors | ForEach-Object { 'Msg {0}, Level {1}, State {2}, Line {3}: {4}' -f $_.Number, $_.Class, $_.State, $_.LineNumber, $_.Message })
+        }
+        if ($Ex -is [System.ComponentModel.Win32Exception]) { $E.native_error = $Ex.NativeErrorCode }
+        if ($Ex -is [System.Net.Sockets.SocketException])   { $E.socket_error = [string]$Ex.SocketErrorCode }
+        $Chain.Add($E)
+        $Ex = $Ex.InnerException
+        $Depth++
+    }
+    $D.exceptions = $Chain.ToArray()
+    return $D
+}
+
+function Write-LogError {
+    param([string]$Message, $Err, [string]$Level = 'ERROR', [string]$Code = 'error')
+    Write-Log $Message $Level -Code $Code -Data (Get-ErrorDetail $Err)
+}
+
+# Runs a script block, logs its duration (and full details if it fails), rethrows.
+# Parameter names are prefixed so they never shadow the caller's variables.
+function Invoke-Timed {
+    param([string]$__Step, [scriptblock]$__Block, [string]$__Level = 'DEBUG')
+    $__Sw = [System.Diagnostics.Stopwatch]::StartNew()
+    Write-Log "BEGIN $__Step" 'TRACE' -Code 'step.begin'
+    try {
+        $__Out = & $__Block
+        Write-Log "END $__Step ($($__Sw.ElapsedMilliseconds) ms)" $__Level -Code 'step.end' -Data ([ordered]@{ step = $__Step; ms = $__Sw.ElapsedMilliseconds })
+        return $__Out
+    } catch {
+        $__D = Get-ErrorDetail $_
+        $__D.step = $__Step
+        $__D.ms   = $__Sw.ElapsedMilliseconds
+        Write-Log "FAILED $__Step after $($__Sw.ElapsedMilliseconds) ms: $($_.Exception.Message)" 'DEBUG' -Code 'step.fail' -Data $__D
+        throw
+    }
+}
+
+# Clean abort (nothing changed yet): logged, then handled by the main block.
+function Stop-Run {
+    param([string]$Message, [string]$Level = 'ERROR')
+    Write-Log $Message $Level -Code 'run.stop'
+    throw (New-Object System.OperationCanceledException $Message)
+}
+
+# Per-server timeline: what happened when (also logged).
+function Add-Timeline {
+    param($St, [string]$Step, [string]$Detail = '', [string]$Level = 'DEBUG')
+    $St.Timeline.Add([ordered]@{ at = (Get-Date); step = $Step; detail = $Detail })
+    $Msg = "[Timeline][$($St.Server)] $Step"
+    if ($Detail) { $Msg += " - $Detail" }
+    Write-Log $Msg $Level -Code "timeline.$Step"
+}
+
+function Format-Time {
+    param($Time)
+    if ($null -eq $Time) { return 'Unknown' }
+    return $Time.ToString('yyyy-MM-dd HH:mm:ss')
+}
+
+function Format-Uptime {
+    param($BootTime)
+    if ($null -eq $BootTime) { return 'Unknown' }
+    $Span = (Get-Date) - $BootTime
+    if ($Span.TotalSeconds -lt 0) { $Span = [TimeSpan]::Zero }
+    return ('{0}d {1}h {2}m' -f $Span.Days, $Span.Hours, $Span.Minutes)
+}
+
+function Format-Flag {
+    param($Value)
+    if ($null -eq $Value) { return 'Unknown' }
+    return "$Value"
+}
+
+function Get-SecondsBetween {
+    param($Start, $End)
+    if ($null -eq $Start -or $null -eq $End) { return '' }
+    return [math]::Round(($End - $Start).TotalSeconds)
+}
+
+# ------------------------------------------------------------------------------
+# Network helpers
+# ------------------------------------------------------------------------------
+# Returns the connect time in ms. Throws if the port is not reachable.
+function Test-TcpPort {
+    param([string]$ComputerName, [int]$Port, [int]$TimeoutMs = 2000)
+    $Sw  = New-Stopwatch
+    $Tcp = New-Object System.Net.Sockets.TcpClient
+    try {
+        $Async = $Tcp.BeginConnect($ComputerName, $Port, $null, $null)
+        if (-not $Async.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) { throw "Port $Port unreachable (timeout $TimeoutMs ms)" }
+        try { $Tcp.EndConnect($Async) }
+        catch { throw "Port $Port unreachable: $(Get-InnermostMessage $_.Exception)" }
+        return [int]$Sw.ElapsedMilliseconds
+    } finally { $Tcp.Close() }
+}
+
+# DNS resolution result WITHOUT the addresses (counts and timing only).
+function Get-DnsSummary {
+    param([string]$ComputerName)
+    $Sw = New-Stopwatch
+    try {
+        $Addr = @([System.Net.Dns]::GetHostAddresses($ComputerName))
+        return [ordered]@{
+            ok         = $true
+            ms         = $Sw.ElapsedMilliseconds
+            ipv4_count = @($Addr | Where-Object { [string]$_.AddressFamily -eq 'InterNetwork' }).Count
+            ipv6_count = @($Addr | Where-Object { [string]$_.AddressFamily -eq 'InterNetworkV6' }).Count
+        }
+    } catch {
+        return [ordered]@{ ok = $false; ms = $Sw.ElapsedMilliseconds; error = (Get-InnermostMessage $_.Exception) }
+    }
+}
+
+# ------------------------------------------------------------------------------
+# Boot time: newest Event 6005 (Event Log service started) read straight from
+# System.evtx over the admin share. Fallback: pagefile.sys LastWriteTime.
+# Returns Time ([datetime] or $null), Source, Detail (why a source failed).
+# ------------------------------------------------------------------------------
+function Get-RemoteBootTime {
+    param([string]$ComputerName)
+
+    $Detail   = New-Object System.Collections.Generic.List[string]
+    $EvtxPath = "\\$ComputerName\C$\Windows\System32\winevt\Logs\System.evtx"
+    if (Test-Path -LiteralPath $EvtxPath) {
+        $Reader = $null
+        $Record = $null
+        try {
+            $Query = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery(
+                $EvtxPath, [System.Diagnostics.Eventing.Reader.PathType]::FilePath, "*[System[EventID=6005]]")
+            $Query.ReverseDirection = $true
+            $Reader = New-Object System.Diagnostics.Eventing.Reader.EventLogReader($Query)
+            $Record = $Reader.ReadEvent()
+            if ($null -ne $Record -and $null -ne $Record.TimeCreated) {
+                return [PSCustomObject]@{ Time = [datetime]$Record.TimeCreated; Source = 'Event6005'; Detail = '' }
+            }
+            $Detail.Add('System.evtx: no event 6005 found')
+        } catch {
+            $Detail.Add("System.evtx read failed: $(Get-InnermostMessage $_.Exception)")
+        } finally {
+            if ($null -ne $Record) { $Record.Dispose() }
+            if ($null -ne $Reader) { $Reader.Dispose() }
+        }
+    } else {
+        $Detail.Add('System.evtx not reachable over the admin share')
+    }
+
+    # NOTE: System.evtx CreationTime is NOT used - it is the log creation date, not the boot time.
+    # pagefile.sys is locked: Test-Path / Get-Item report it as missing, but a
+    # directory listing (Get-ChildItem -Filter) still returns its timestamps.
+    try {
+        $PageFile = Get-ChildItem -LiteralPath "\\$ComputerName\C$\" -Filter 'pagefile.sys' -Force -ErrorAction Stop |
+                    Select-Object -First 1
+        if ($null -ne $PageFile) {
+            return [PSCustomObject]@{ Time = $PageFile.LastWriteTime; Source = 'PagefileHeuristic'; Detail = ($Detail -join '; ') }
+        }
+        $Detail.Add('pagefile.sys not found on C:')
+    } catch {
+        $Detail.Add("pagefile listing failed: $(Get-InnermostMessage $_.Exception)")
+    }
+
+    return [PSCustomObject]@{ Time = $null; Source = 'None'; Detail = ($Detail -join '; ') }
+}
+
+# ------------------------------------------------------------------------------
+# Boot / shutdown / update events from System.evtx (for the debug log)
+#   41 Kernel-Power unexpected | 109 shutdown transition | 1074/1076 who and why
+#   6005/6006 event log start/stop | 6008 unexpected shutdown | 6009 OS info
+#   6013 uptime | 12/13 Kernel-General OS start/stop | 19/20/43 Windows Update
+# Throws if System.evtx cannot be read.
+# ------------------------------------------------------------------------------
+function Get-RemoteRebootEvents {
+    param([string]$ComputerName, [datetime]$Since, [int]$Max = 30)
+    $EvtxPath = "\\$ComputerName\C$\Windows\System32\winevt\Logs\System.evtx"
+    $SinceUtc = $Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.000Z')
+    $IdFilter = (@(41, 109, 1074, 1076, 6005, 6006, 6008, 6009, 6013, 12, 13, 19, 20, 43) | ForEach-Object { "EventID=$_" }) -join ' or '
+    $XPath    = "*[System[($IdFilter) and TimeCreated[@SystemTime>='$SinceUtc']]]"
+
+    $Events = New-Object System.Collections.Generic.List[object]
+    $Reader = $null
+    try {
+        $Query = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery(
+            $EvtxPath, [System.Diagnostics.Eventing.Reader.PathType]::FilePath, $XPath)
+        $Query.ReverseDirection = $true
+        $Reader = New-Object System.Diagnostics.Eventing.Reader.EventLogReader($Query)
+        while ($Events.Count -lt $Max) {
+            $R = $Reader.ReadEvent()
+            if ($null -eq $R) { break }
+            try {
+                $Msg = $null
+                try { $Msg = $R.FormatDescription() } catch {}
+                if (-not $Msg) { $Msg = (@($R.Properties | ForEach-Object { "$($_.Value)" }) -join ' | ') }
+                $Msg = ("$Msg" -replace '\s+', ' ').Trim()
+                if ($Msg.Length -gt 400) { $Msg = $Msg.Substring(0, 400) + '...' }
+                $Events.Add([ordered]@{ time = $R.TimeCreated; id = $R.Id; provider = $R.ProviderName; level = $R.Level; message = $Msg })
+            } finally { $R.Dispose() }
+        }
+    } finally {
+        if ($null -ne $Reader) { $Reader.Dispose() }
+    }
+    $Events.Reverse()   # oldest first
+    $Events
+}
+
+# Logs the events at DEBUG. Never throws.
+function Write-RebootEvents {
+    param([string]$Server, [datetime]$Since, [int]$Max, [string]$Label)
+    if ($LevelRank['DEBUG'] -lt $FileMinRank) { return }
+    $Sw = New-Stopwatch
+    try {
+        $Events = @(Get-RemoteRebootEvents -ComputerName $Server -Since $Since -Max $Max)
+        Write-Log "[Events][$Server] ${Label}: $($Events.Count) boot/shutdown/update event(s) since $(Format-Time $Since) (read in $($Sw.ElapsedMilliseconds) ms)" 'DEBUG' -Code 'server.events' -Data ([ordered]@{ label = $Label; events = $Events })
+    } catch {
+        Write-Log "[Events][$Server] ${Label}: System.evtx not readable: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'server.events.error' -Data (Get-ErrorDetail $_)
+    }
+}
+
+# ------------------------------------------------------------------------------
+# Pending reboot via Remote Registry (.NET, so "key missing" and "access
+# failed" are distinguishable). NeedsReboot = $true / $false / $null (unknown).
+# $Hklm: remote HKLM opened by the caller ($null if that failed, $RegError says why).
+# ------------------------------------------------------------------------------
+function Get-PendingRebootState {
+    param([string]$ComputerName, $Hklm, [string]$RegError)
+
+    $Reasons = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $Hklm) { try {
+        $SessionMgr = $Hklm.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager')
+        if ($null -ne $SessionMgr) {
+            $Pfro = $SessionMgr.GetValue('PendingFileRenameOperations')
+            if ($null -ne $Pfro -and @($Pfro | Where-Object { $_ }).Count -gt 0) {
+                $Reasons.Add("PendingFileRenameOperations($(@($Pfro | Where-Object { $_ }).Count) entries)")
+            }
+            $SessionMgr.Close()
+        }
+
+        foreach ($KeyPath in @(
+                'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
+                'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')) {
+            $Key = $Hklm.OpenSubKey($KeyPath)
+            if ($null -ne $Key) {
+                $Reasons.Add(($KeyPath -split '\\')[-1])
+                $Key.Close()
+            }
+        }
+
+        return [PSCustomObject]@{ NeedsReboot = ($Reasons.Count -gt 0); Reasons = ($Reasons -join ', '); Source = 'RemoteRegistry'; RegError = $null }
+    } catch {
+        $RegError = Get-InnermostMessage $_.Exception
+    } }
+
+    # Fallback when the registry is unreachable: WinSxS marker files
+    foreach ($Marker in 'pending.xml', 'reboot.xml') {
+        if (Test-Path -LiteralPath "\\$ComputerName\C$\Windows\WinSxS\$Marker") {
+            return [PSCustomObject]@{ NeedsReboot = $true; Reasons = "WinSxS\$Marker"; Source = 'WinSxSMarker'; RegError = $RegError }
+        }
+    }
+    return [PSCustomObject]@{ NeedsReboot = $null; Reasons = "Unknown - registry unreachable: $RegError"; Source = 'None'; RegError = $RegError }
+}
+
+# ------------------------------------------------------------------------------
+# OS build as Windows shows it (winver): CurrentBuildNumber.UBR from the
+# registry, e.g. 20348.2762. UBR (update build revision) is what every monthly
+# cumulative update raises. Fallback (only when the registry fails): version of
+# ntoskrnl.exe over the admin share.
+# $Hklm: remote HKLM opened by the caller ($null if that failed, $RegError says why).
+# Returns Build/Ubr ([int] or $null), Version (10.0.b.u), Name, Source, Error.
+# ------------------------------------------------------------------------------
+function Get-RemoteOsInfo {
+    param([string]$ComputerName, $Hklm, [string]$RegError)
+    $Err = $RegError
+    if ($null -ne $Hklm) { try {
+        $Key  = $Hklm.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion')
+        if ($null -eq $Key) { throw 'key Windows NT\CurrentVersion not found' }
+        try {
+            $BuildText = "$($Key.GetValue('CurrentBuildNumber'))"
+            $UbrValue  = $Key.GetValue('UBR')
+            $Name      = "$($Key.GetValue('ProductName'))"
+            $Display   = "$($Key.GetValue('DisplayVersion'))"
+            if (-not $Display) { $Display = "$($Key.GetValue('ReleaseId'))" }
+        } finally { $Key.Close() }
+        if ($BuildText -notmatch '^\d+$' -or $null -eq $UbrValue) { throw "CurrentBuildNumber '$BuildText' / UBR '$UbrValue' not usable" }
+        $Build = [int]$BuildText
+        $Ubr   = [int]$UbrValue
+        if ($Display) { $Name = "$Name ($Display)" }
+        return [PSCustomObject]@{ Build = $Build; Ubr = $Ubr; Version = "10.0.$Build.$Ubr"; Name = $Name; Source = 'Registry'; Error = $null }
+    } catch {
+        $Err = Get-InnermostMessage $_.Exception
+    } }
+    $Kernel = ''
+    try { $Kernel = "$((Get-Item -LiteralPath "\\$ComputerName\C$\Windows\System32\ntoskrnl.exe" -ErrorAction Stop).VersionInfo.ProductVersion)" }
+    catch { $Err = "$Err; ntoskrnl.exe: $(Get-InnermostMessage $_.Exception)" }
+    if ($Kernel -match '^\s*\d+\.\d+\.(\d+)\.(\d+)') {
+        return [PSCustomObject]@{ Build = [int]$Matches[1]; Ubr = [int]$Matches[2]; Version = $Kernel.Trim(); Name = 'Unknown'; Source = 'ntoskrnl'; Error = $Err }
+    }
+    return [PSCustomObject]@{ Build = $null; Ubr = $null; Version = 'Unknown'; Name = 'Unknown'; Source = 'None'; Error = $Err }
+}
+
+# ------------------------------------------------------------------------------
+# Full status over SMB. Throws if the server is not reachable / not authorized.
+# Logs a diagnostic line (timings of every sub-check) at $DiagLevel.
+# -BootOnly (reboot polling): only reachability + boot time; build and
+# pending-reboot fields are $null (the remote registry may not be up yet).
+# ------------------------------------------------------------------------------
+function Get-ServerStatus {
+    param([string]$ComputerName, [ValidateSet('TRACE', 'DEBUG')][string]$DiagLevel = 'DEBUG', [switch]$BootOnly)
+
+    $Total = New-Stopwatch
+    $Diag  = [ordered]@{}
+    $Diag.tcp445_ms = Test-TcpPort -ComputerName $ComputerName -Port 445
+
+    # Kerberos SSO check
+    $Sw      = New-Stopwatch
+    $NetOut  = net use "\\$ComputerName\IPC$" 2>&1
+    $NetCode = $LASTEXITCODE
+    $Diag.netuse_ms   = $Sw.ElapsedMilliseconds
+    $Diag.netuse_exit = $NetCode
+    if ($NetCode -ne 0) { throw "SMB auth failed (net use exit $NetCode): $(($NetOut | Out-String).Trim())" }
+
+    try {
+        $Os      = [PSCustomObject]@{ Build = $null; Ubr = $null; Version = $null; Name = $null; Source = $null; Error = $null }
+        $Pending = [PSCustomObject]@{ NeedsReboot = $null; Reasons = $null; Source = $null; RegError = $null }
+        if (-not $BootOnly) {
+            # One remote registry connection for the OS build and the pending-reboot flags
+            $Sw.Restart()
+            $Hklm     = $null
+            $RegError = $null
+            try { $Hklm = [Microsoft.Win32.RegistryKey]::OpenRemoteBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $ComputerName) }
+            catch { $RegError = Get-InnermostMessage $_.Exception; $Diag.registry_error = $RegError }
+            $Diag.registry_open_ms = $Sw.ElapsedMilliseconds
+            try {
+                $Sw.Restart()
+                $Os = Get-RemoteOsInfo -ComputerName $ComputerName -Hklm $Hklm -RegError $RegError
+                $Diag.os_ms        = $Sw.ElapsedMilliseconds
+                $Diag.os_name      = $Os.Name
+                $Diag.build_source = $Os.Source
+                if ($Os.Error) { $Diag.os_error = $Os.Error }
+
+                $Sw.Restart()
+                $Pending = Get-PendingRebootState -ComputerName $ComputerName -Hklm $Hklm -RegError $RegError
+                $Diag.pending_ms     = $Sw.ElapsedMilliseconds
+                $Diag.pending_source = $Pending.Source
+                if ($Pending.RegError) { $Diag.pending_error = $Pending.RegError }
+            } finally {
+                if ($null -ne $Hklm) { $Hklm.Close() }
+            }
+        }
+
+        $Sw.Restart()
+        $Boot = Get-RemoteBootTime -ComputerName $ComputerName
+        $Diag.boot_ms     = $Sw.ElapsedMilliseconds
+        $Diag.boot_source = $Boot.Source
+        if ($Boot.Detail) { $Diag.boot_detail = $Boot.Detail }
+        $Diag.total_ms = $Total.ElapsedMilliseconds
+
+        $Line = "[Status][$ComputerName] Online | boot $(Format-Time $Boot.Time) ($($Boot.Source))"
+        if (-not $BootOnly) {
+            $Line += " | build $($Os.Version) | pending reboot $(Format-Flag $Pending.NeedsReboot)$(if ($Pending.Reasons) { " ($($Pending.Reasons))" })"
+        }
+        Write-Log "$Line | $($Diag.total_ms) ms" $DiagLevel -Code 'server.status' -Data $Diag
+
+        return [PSCustomObject]@{
+            Online         = $true
+            NeedsReboot    = $Pending.NeedsReboot
+            PendingReasons = $Pending.Reasons
+            BuildVer       = $Os.Version
+            OsBuild        = $Os.Build
+            OsUbr          = $Os.Ubr
+            OsName         = $Os.Name
+            BuildSource    = $Os.Source
+            BootTime       = $Boot.Time
+            BootSource     = $Boot.Source
+            LastBoot       = Format-Time $Boot.Time
+            Uptime         = Format-Uptime $Boot.Time
+        }
+    } finally {
+        $null = net use "\\$ComputerName\IPC$" /delete /y 2>&1
+    }
+}
+
+# ------------------------------------------------------------------------------
+# A reboot counts only if the server booted AFTER the reboot was issued
+# (allowing for clock skew) and later than the boot time seen before it.
+# Answering on port 445 alone proves nothing - the server may still be
+# shutting down / installing updates.
+# ------------------------------------------------------------------------------
+function Test-RebootCompleted {
+    param($Status, $IssuedAt, $PreBootTime)
+    if ($null -eq $Status -or $null -eq $Status.BootTime -or $null -eq $IssuedAt) { return $false }
+    if ($Status.BootTime -le $IssuedAt.AddMinutes(-$ClockSkewToleranceMinutes)) { return $false }
+    if ($null -ne $PreBootTime -and $Status.BootTime -le $PreBootTime.AddMinutes(1)) { return $false }
+    return $true
+}
+
+# $Targets: hashtable Server -> state object (needs IssuedAt, PreBootTime, Verified)
+# Records per server: first failed poll (went down), first good poll after
+# that (came back), boot confirmed. Every poll is logged at TRACE.
+function Wait-ServersRebooted {
+    param([hashtable]$Targets, [int]$TimeoutMinutes)
+    if ($Targets.Count -eq 0) { return }
+
+    $PrevServer = $Ctx.Server
+    Write-Log "Waiting $ShutdownGraceSeconds s grace before polling $($Targets.Count) server(s); timeout $TimeoutMinutes min, poll every $PollIntervalSeconds s." 'DEBUG' -Code 'wait.start'
+    Start-Sleep -Seconds $ShutdownGraceSeconds
+    $Deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    $Pending  = New-Object System.Collections.Generic.List[string]
+    foreach ($Name in $Targets.Keys) { $Pending.Add($Name) }
+    $Attempt  = 0
+
+    while ($Pending.Count -gt 0 -and (Get-Date) -lt $Deadline) {
+        $Attempt++
+        foreach ($S in @($Pending)) {
+            $Ctx.Server = $S
+            $St     = $Targets[$S]
+            $Status = $null
+            $Fail   = $null
+            try { $Status = Get-ServerStatus -ComputerName $S -DiagLevel 'TRACE' -BootOnly }
+            catch { $Fail = $_.Exception.Message }
+
+            if ($null -eq $Status) {
+                $St.LastPoll = "poll #${Attempt}: unreachable - $Fail"
+                if ($null -eq $St.Timing['ObservedDownAt']) {
+                    $St.Timing['ObservedDownAt'] = Get-Date
+                    Add-Timeline $St 'went.down' "first failed poll #$Attempt ($Fail)"
+                }
+                Write-Log "[Poll #$Attempt][$S] unreachable: $Fail" 'TRACE' -Code 'poll.down'
+                continue
+            }
+
+            if ($null -ne $St.Timing['ObservedDownAt'] -and $null -eq $St.Timing['ObservedUpAt']) {
+                $St.Timing['ObservedUpAt'] = Get-Date
+                Add-Timeline $St 'came.up' "SMB answering again on poll #$Attempt"
+            }
+            if (Test-RebootCompleted -Status $Status -IssuedAt $St.IssuedAt -PreBootTime $St.PreBootTime) {
+                $St.Verified = $true
+                $St.Timing['VerifiedAt']    = Get-Date
+                $St.Timing['BootTimeAfter'] = $Status.BootTime
+                $St.LastPoll = "poll #${Attempt}: reboot confirmed"
+                Add-Timeline $St 'boot.verified' "booted $($Status.LastBoot) via $($Status.BootSource), $(Get-SecondsBetween $St.IssuedAt (Get-Date)) s after the reboot was issued"
+                Write-Log "[Verify-Up][$S] Reboot confirmed. Booted $($Status.LastBoot) (uptime $($Status.Uptime), source $($Status.BootSource))."
+                $null = $Pending.Remove($S)
+            } else {
+                $St.LastPoll = "poll #${Attempt}: online, boot time $(Format-Time $Status.BootTime) ($($Status.BootSource)) not newer than the reboot request $(Format-Time $St.IssuedAt)"
+                Write-Log "[Poll #$Attempt][$S] online but boot time $(Format-Time $Status.BootTime) ($($Status.BootSource)) is not after the reboot request $(Format-Time $St.IssuedAt) / previous boot $(Format-Time $St.PreBootTime)" 'TRACE' -Code 'poll.notyet'
+            }
+        }
+        if ($Pending.Count -gt 0) { Start-Sleep -Seconds $PollIntervalSeconds }
+    }
+    $Ctx.Server = $PrevServer
+
+    if ($Pending.Count -gt 0) {
+        foreach ($S in $Pending) {
+            $St = $Targets[$S]
+            Write-Log "[Verify-Up][$S] NOT confirmed after $Attempt poll(s). Last: $($St.LastPoll)" 'DEBUG' -Code 'wait.timeout.server' -Data ([ordered]@{ timing = $St.Timing })
+        }
+        throw "CRITICAL FAIL-SAFE: no confirmed reboot within $TimeoutMinutes min for: $($Pending -join ', ')"
+    }
+}
+
+# ------------------------------------------------------------------------------
+# F5 drain / restore via health.txt
+# ------------------------------------------------------------------------------
+function Get-F5Paths {
+    param([string]$Server)
+    $Health = "\\$Server\$F5HealthRelPath"
+    return [PSCustomObject]@{ Health = $Health; Backup = "$Health.bak"; Leaf = (Split-Path -Path $Health -Leaf) }
+}
+
+# Returns $true when the restore step applies after the reboot: the node is out
+# of the pool (live), or would be (dry run - Exit-F5Drain then only logs).
+function Enter-F5Drain {
+    param([string]$Server, $St)
+    $P = Get-F5Paths -Server $Server
+    $HasHealth = Test-Path -LiteralPath $P.Health
+    $HasBackup = Test-Path -LiteralPath $P.Backup
+    Write-Log "[F5 DRAIN][$Server] $($P.Leaf) present: $HasHealth | $($P.Leaf).bak present: $HasBackup | path $($P.Health)" 'DEBUG' -Code 'f5.check'
+
+    if ($HasHealth -and $HasBackup) {
+        throw "Both $($P.Leaf) and $($P.Leaf).bak exist. Resolve manually before rebooting this node."
+    }
+    if ($HasBackup) {
+        Write-Log "[F5 DRAIN][$Server] Already drained ($($P.Leaf).bak left by an earlier run). It will be restored after the reboot." 'WARN'
+        return $true
+    }
+    if (-not $HasHealth) {
+        Write-Log "[F5 DRAIN][$Server] $($P.Leaf) not found - node cannot be drained. Rebooting without drain." 'WARN'
+        return $false
+    }
+    if ($DryRun) {
+        Write-Log "[DRY-RUN][F5 DRAIN][$Server] Would rename $($P.Leaf) -> $($P.Leaf).bak and wait $F5DrainSeconds s."
+        return $true
+    }
+
+    Invoke-Timed "rename $($P.Leaf) -> .bak on $Server" { Rename-Item -LiteralPath $P.Health -NewName "$($P.Leaf).bak" -ErrorAction Stop }
+    Add-Timeline $St 'f5.drained' "$($P.Leaf) renamed, waiting $F5DrainSeconds s"
+    Write-Log "[F5 DRAIN][$Server] $($P.Leaf) renamed. Draining connections for $F5DrainSeconds s..."
+    Start-Sleep -Seconds $F5DrainSeconds
+    Add-Timeline $St 'f5.drain.wait.done'
+    return $true
+}
+
+function Exit-F5Drain {
+    param([string]$Server, $St)
+    $P = Get-F5Paths -Server $Server
+    if ($DryRun) {
+        Write-Log "[DRY-RUN][F5 RECOVERY][$Server] Would rename $($P.Leaf).bak -> $($P.Leaf)."
+        return
+    }
+    if (Test-Path -LiteralPath $P.Health) {
+        Write-Log "[F5 RECOVERY][$Server] $($P.Leaf) already present; leaving $($P.Leaf).bak for manual review." 'WARN'
+        return
+    }
+    Invoke-Timed "rename $($P.Leaf).bak -> $($P.Leaf) on $Server" { Rename-Item -LiteralPath $P.Backup -NewName $P.Leaf -ErrorAction Stop }
+    if ($null -ne $St) { Add-Timeline $St 'f5.restored' }
+    Write-Log "[F5 RECOVERY][$Server] $($P.Leaf) restored. Node returning to pool."
+}
+
+# ------------------------------------------------------------------------------
+# SQL Server Always On + Windows failover cluster (waves named *SQL_AG*)
+# SQL access uses System.Data.SqlClient (built into .NET Framework, no module)
+# with Windows authentication of the account running this script.
+# ------------------------------------------------------------------------------
+$SqlQueryLocalAgs = @'
+SELECT ag.name AS ag_name, ar.replica_server_name AS local_replica,
+       ars.role_desc AS local_role, ags.primary_replica
+FROM sys.availability_groups ag
+JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
+JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id AND ars.is_local = 1
+LEFT JOIN sys.dm_hadr_availability_group_states ags ON ags.group_id = ag.group_id
+ORDER BY ag.name
+'@
+
+$SqlQueryAgHealth = @'
+SELECT ags.synchronization_health_desc AS ag_health
+FROM sys.dm_hadr_availability_group_states ags
+JOIN sys.availability_groups ag ON ag.group_id = ags.group_id
+WHERE ag.name = @ag
+'@
+
+$SqlQueryAgReplicas = @'
+SELECT ar.replica_server_name, ar.availability_mode_desc, ar.failover_mode_desc,
+       ars.role_desc, ars.operational_state_desc, ars.recovery_health_desc,
+       ars.synchronization_health_desc, ars.connected_state_desc
+FROM sys.availability_groups ag
+JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
+LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
+WHERE ag.name = @ag
+'@
+
+$SqlQueryAgDbStates = @'
+SELECT ar.replica_server_name, DB_NAME(drs.database_id) AS db_name,
+       drs.is_local, drs.synchronization_state_desc, drs.synchronization_health_desc,
+       drs.is_suspended, drs.suspend_reason_desc,
+       drs.log_send_queue_size, drs.log_send_rate, drs.redo_queue_size, drs.redo_rate,
+       drs.last_commit_time
+FROM sys.dm_hadr_database_replica_states drs
+JOIN sys.availability_replicas ar ON ar.replica_id = drs.replica_id
+JOIN sys.availability_groups ag ON ag.group_id = drs.group_id
+WHERE ag.name = @ag
+ORDER BY ar.replica_server_name, db_name
+'@
+
+$SqlQueryFailoverReady = @'
+SELECT COUNT(*) AS total,
+       ISNULL(SUM(CASE WHEN dcs.is_failover_ready = 1 THEN 1 ELSE 0 END), 0) AS ready
+FROM sys.dm_hadr_database_replica_cluster_states dcs
+JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = dcs.replica_id AND ars.is_local = 1
+JOIN sys.availability_groups ag ON ag.group_id = ars.group_id
+WHERE ag.name = @ag
+'@
+
+$SqlQueryLocalRole = @'
+SELECT ars.role_desc
+FROM sys.dm_hadr_availability_replica_states ars
+JOIN sys.availability_groups ag ON ag.group_id = ars.group_id
+WHERE ars.is_local = 1 AND ag.name = @ag
+'@
+
+$SqlQueryServerInfo = @'
+SELECT @@SERVERNAME AS server_name,
+       CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS nvarchar(256)) AS physical_name,
+       CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(64)) AS product_version,
+       CAST(SERVERPROPERTY('ProductLevel') AS nvarchar(64)) AS product_level,
+       CAST(SERVERPROPERTY('ProductUpdateLevel') AS nvarchar(64)) AS product_update_level,
+       CAST(SERVERPROPERTY('Edition') AS nvarchar(128)) AS edition,
+       CAST(SERVERPROPERTY('IsHadrEnabled') AS int) AS hadr_enabled,
+       CAST(SERVERPROPERTY('HadrManagerStatus') AS int) AS hadr_manager_status,
+       (SELECT sqlserver_start_time FROM sys.dm_os_sys_info) AS sql_start_time,
+       (SELECT TOP 1 cluster_name FROM sys.dm_hadr_cluster) AS cluster_name
+'@
+
+$SqlSeen = @{}   # instances already connected once (version logged)
+
+# Runs a query and outputs one DataRow per result row (callers wrap in @()).
+# Logs connect/query timings (TRACE), result rows (TRACE), failures (DEBUG).
+# Names found in the result (AGs, replicas, cluster) get aliases BEFORE logging.
+function Invoke-SqlQuery {
+    param(
+        [string]$Instance,
+        [string]$Query,
+        [hashtable]$Parameters = @{},
+        [int]$TimeoutSeconds = 30,
+        [switch]$NonQuery,
+        [string]$Name = 'adhoc'
+    )
+    $Sw = New-Stopwatch
+    $Builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+    $Builder['Data Source']         = $Instance
+    $Builder['Initial Catalog']     = 'master'
+    $Builder['Integrated Security'] = $true
+    $Builder['Connect Timeout']     = 10
+    $Builder['Application Name']    = 'Staged-Reboot'
+
+    $Conn = New-Object System.Data.SqlClient.SqlConnection($Builder.ConnectionString)
+    try {
+        $Conn.Open()
+        $OpenMs = $Sw.ElapsedMilliseconds
+        if (-not $SqlSeen.ContainsKey($Instance)) {
+            $SqlSeen[$Instance] = $true
+            Write-Log "[SQL][$Instance] First connection: server version $($Conn.ServerVersion), open took $OpenMs ms" 'DEBUG' -Code 'sql.connect'
+        }
+        $Cmd = $Conn.CreateCommand()
+        $Cmd.CommandText    = $Query
+        $Cmd.CommandTimeout = $TimeoutSeconds
+        foreach ($Key in $Parameters.Keys) { $null = $Cmd.Parameters.AddWithValue("@$Key", $Parameters[$Key]) }
+
+        if ($NonQuery) {
+            $Affected = $Cmd.ExecuteNonQuery()
+            Write-Log "[SQL][$Instance] $Name executed in $($Sw.ElapsedMilliseconds) ms (open $OpenMs ms)" 'DEBUG' -Code 'sql.exec' -Data ([ordered]@{ query = $Name; params = $Parameters; ms = $Sw.ElapsedMilliseconds; affected = $Affected })
+            return
+        }
+
+        $Table  = New-Object System.Data.DataTable
+        $Reader = $Cmd.ExecuteReader()
+        try { $Table.Load($Reader) } finally { $Reader.Close() }
+
+        foreach ($Row in $Table.Rows) {
+            foreach ($Col in $Table.Columns) {
+                $V = $Row[$Col]
+                if ($V -is [DBNull]) { continue }
+                switch -Regex ($Col.ColumnName) {
+                    '^ag_name$'                          { $null = Register-Alias -Name ([string]$V) -Kind 'AG' }
+                    '^cluster_name$'                     { $null = Register-HostAlias -Name ([string]$V) -Kind 'CLU' }
+                    'replica|^server_name$|^physical_name$' { Register-SqlName ([string]$V) }
+                }
+            }
+        }
+        Write-Log "[SQL][$Instance] $Name -> $($Table.Rows.Count) row(s) in $($Sw.ElapsedMilliseconds) ms (open $OpenMs ms)" 'TRACE' -Code 'sql.query' -Data ([ordered]@{ query = $Name; params = $Parameters; rows = @($Table.Rows) })
+        foreach ($Row in $Table.Rows) { $Row }
+    } catch {
+        $D = Get-ErrorDetail $_
+        $D.query = $Name
+        $D.ms    = $Sw.ElapsedMilliseconds
+        $D.params = $Parameters
+        Write-Log "[SQL][$Instance] $Name FAILED after $($Sw.ElapsedMilliseconds) ms: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'sql.error' -Data $D
+        throw
+    } finally {
+        $Conn.Dispose()
+    }
+}
+
+# replica_server_name is HOST or HOST\INSTANCE; short host names get the domain suffix.
+function Resolve-SqlInstance {
+    param([string]$Name)
+    $HostPart, $InstancePart = $Name -split '\\', 2
+    $HostPart = ConvertTo-Fqdn $HostPart
+    Register-SqlName $Name
+    if ($InstancePart) { return "$HostPart\$InstancePart" }
+    return $HostPart
+}
+
+function Get-AgHealth {
+    param([string]$PrimaryInstance, [string]$AgName)
+    $Row = @(Invoke-SqlQuery -Name 'ag-health' -Instance $PrimaryInstance -Query $SqlQueryAgHealth -Parameters @{ ag = $AgName }) | Select-Object -First 1
+    if ($null -eq $Row) { return 'UNKNOWN' }
+    return [string]$Row.ag_health
+}
+
+# Health of one AG as seen from its current primary (the only authoritative view).
+function Get-AgHealthForRow {
+    param($AgRow)
+    $PrimaryName = [string]$AgRow.primary_replica
+    if (-not $PrimaryName) { return 'UNKNOWN (primary not known)' }
+    return Get-AgHealth -PrimaryInstance (Resolve-SqlInstance $PrimaryName) -AgName ([string]$AgRow.ag_name)
+}
+
+# One-line summary for logs and the report. Never throws.
+function Get-SqlAgSummary {
+    param([string]$Instance)
+    try {
+        $Ags = @(Invoke-SqlQuery -Name 'local-ags' -Instance $Instance -Query $SqlQueryLocalAgs)
+        if ($Ags.Count -eq 0) { return [PSCustomObject]@{ Text = 'No availability groups'; AllHealthy = $true } }
+        $AllHealthy = $true
+        $Parts = foreach ($Ag in $Ags) {
+            $Health = 'UNKNOWN'
+            try { $Health = Get-AgHealthForRow -AgRow $Ag }
+            catch { Write-Log "[SQL][$Instance] AG '$($Ag.ag_name)': health query failed: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'sql.health.error' }
+            if ($Health -ne 'HEALTHY') { $AllHealthy = $false }
+            "$($Ag.ag_name)=$($Ag.local_role)/$Health"
+        }
+        return [PSCustomObject]@{ Text = ($Parts -join '; '); AllHealthy = $AllHealthy }
+    } catch {
+        return [PSCustomObject]@{ Text = "SQL ERROR: $(Get-InnermostMessage $_.Exception)"; AllHealthy = $false }
+    }
+}
+
+function Get-MaxValue {
+    param($Rows, [string]$Column)
+    $Values = @($Rows | ForEach-Object { $_.$Column } | Where-Object { $null -ne $_ -and $_ -isnot [DBNull] })
+    if ($Values.Count -eq 0) { return $null }
+    return ($Values | Measure-Object -Maximum).Maximum
+}
+
+# Replica + database state of one AG (read on the given instance, normally the
+# primary, which sees all replicas). Never throws.
+function Write-AgDiagnostics {
+    param([string]$Instance, [string]$AgName, [string]$Label, [string]$Level = 'DEBUG')
+    if ($LevelRank[$Level] -lt $FileMinRank) { return }
+    try {
+        $Reps = @(Invoke-SqlQuery -Name 'ag-replicas' -Instance $Instance -Query $SqlQueryAgReplicas -Parameters @{ ag = $AgName })
+        $Dbs  = @(Invoke-SqlQuery -Name 'ag-db-states' -Instance $Instance -Query $SqlQueryAgDbStates -Parameters @{ ag = $AgName })
+        $Summary = @(foreach ($R in $Reps) {
+            $Rn   = [string]$R.replica_server_name
+            $Mine = @($Dbs | Where-Object { [string]$_.replica_server_name -eq $Rn })
+            [ordered]@{
+                replica          = $Rn
+                role             = [string]$R.role_desc
+                mode             = [string]$R.availability_mode_desc
+                failover_mode    = [string]$R.failover_mode_desc
+                operational      = [string]$R.operational_state_desc
+                sync_health      = [string]$R.synchronization_health_desc
+                connected        = [string]$R.connected_state_desc
+                databases        = $Mine.Count
+                db_states        = (@($Mine | Group-Object -Property synchronization_state_desc | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ', ')
+                suspended        = @($Mine | Where-Object { $_.is_suspended -eq $true }).Count
+                max_log_send_kb  = Get-MaxValue $Mine 'log_send_queue_size'
+                max_redo_kb      = Get-MaxValue $Mine 'redo_queue_size'
+            }
+        })
+        Write-Log "[SQL][AG $AgName] ${Label}: $($Reps.Count) replica(s), $($Dbs.Count) database replica state(s)" $Level -Code 'sql.ag.diag' -Data ([ordered]@{ label = $Label; read_on = $Instance; replicas = $Summary })
+        if ($FileMinRank -eq 0 -and $Dbs.Count -gt 0) {
+            Write-Log "[SQL][AG $AgName] ${Label}: database states" 'TRACE' -Code 'sql.ag.dbs' -Data ([ordered]@{ label = $Label; databases = $Dbs })
+        }
+    } catch {
+        Write-Log "[SQL][AG $AgName] ${Label}: diagnostics failed: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'sql.ag.diag.error'
+    }
+}
+
+function Get-ClusterNodeName {
+    param([string]$Server)
+    return Get-ShortName $Server
+}
+
+# Node state as text (Up / Paused / Down / Joining / Unknown ...). Never throws.
+function Get-ClusterNodeStateText {
+    param([string]$Server)
+    if (-not $ClusterModuleOk) { return 'Unknown (FailoverClusters module missing)' }
+    try { return [string](Get-ClusterNode -Name (Get-ClusterNodeName $Server) -Cluster $Server -ErrorAction Stop).State }
+    catch { return "Unknown ($(Get-InnermostMessage $_.Exception))" }
+}
+
+# Cluster name, quorum, every node and every role with owner/state. Never throws.
+function Write-ClusterDiagnostics {
+    param([string]$Server, [string]$Label, [string]$Level = 'DEBUG')
+    if (-not $ClusterModuleOk -or $LevelRank[$Level] -lt $FileMinRank) { return }
+    $Sw = New-Stopwatch
+    try {
+        $Cl = Get-Cluster -Name $Server -ErrorAction Stop
+        $null = Register-HostAlias -Name ([string]$Cl.Name) -Kind 'CLU'
+        $Nodes = @(Get-ClusterNode -Cluster $Server -ErrorAction Stop)
+        foreach ($N in $Nodes) { $null = Register-HostAlias -Name ([string]$N.Name) }
+        $Groups = @(Get-ClusterGroup -Cluster $Server -ErrorAction Stop)
+        foreach ($G in $Groups) {
+            $Gn = [string]$G.Name
+            if ($Gn -notin @('Cluster Group', 'Available Storage')) { $null = Register-Alias -Name $Gn -Kind 'ROLE' }
+        }
+        $Quorum = $null
+        try { $Quorum = Get-ClusterQuorum -Cluster $Server -ErrorAction Stop } catch {}
+
+        $Data = [ordered]@{
+            label           = $Label
+            ms              = $Sw.ElapsedMilliseconds
+            cluster         = [string]$Cl.Name
+            quorum_type     = if ($Quorum) { [string]$Quorum.QuorumType } else { 'Unknown' }
+            quorum_resource = if ($Quorum -and $Quorum.QuorumResource) { [string]$Quorum.QuorumResource.Name } else { '' }
+            nodes           = @($Nodes | ForEach-Object { [ordered]@{ name = [string]$_.Name; state = [string]$_.State; drain = [string]$_.DrainStatus; node_weight = $_.NodeWeight; dynamic_weight = $_.DynamicWeight } })
+            roles           = @($Groups | ForEach-Object { [ordered]@{ name = [string]$_.Name; owner = [string]$_.OwnerNode; state = [string]$_.State } })
+        }
+        Write-Log "[Cluster][$Server] ${Label}: $($Nodes.Count) node(s), $($Groups.Count) role(s)" $Level -Code 'cluster.diag' -Data $Data
+    } catch {
+        Write-Log "[Cluster][$Server] ${Label}: diagnostics failed: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'cluster.diag.error' -Data (Get-ErrorDetail $_)
+    }
+}
+
+# Instance info + every AG on the node + cluster. Never throws.
+function Write-SqlNodeDiagnostics {
+    param([string]$Server, $St, [string]$Label)
+    if ($LevelRank['DEBUG'] -lt $FileMinRank) { return }
+    try {
+        $Info = @(Invoke-SqlQuery -Name 'server-info' -Instance $St.SqlInstance -Query $SqlQueryServerInfo) | Select-Object -First 1
+        Write-Log "[SQL][$Server] ${Label}: instance $($St.SqlInstance) info" 'DEBUG' -Code 'sql.server.info' -Data ([ordered]@{ label = $Label; info = $Info })
+    } catch {
+        Write-Log "[SQL][$Server] ${Label}: instance info failed: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'sql.server.info.error'
+    }
+    try {
+        foreach ($Ag in @(Invoke-SqlQuery -Name 'local-ags' -Instance $St.SqlInstance -Query $SqlQueryLocalAgs)) {
+            if ([string]$Ag.primary_replica) {
+                Write-AgDiagnostics -Instance (Resolve-SqlInstance ([string]$Ag.primary_replica)) -AgName ([string]$Ag.ag_name) -Label $Label
+            }
+        }
+    } catch {
+        Write-Log "[SQL][$Server] ${Label}: AG list failed: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'sql.ags.error'
+    }
+    Write-ClusterDiagnostics -Server $Server -Label $Label
+}
+
+# Resume a paused node (no failback). Throws if it does not end up Up.
+function Resume-SqlClusterNode {
+    param([string]$Server, $St)
+    $NodeName = Get-ClusterNodeName $Server
+    $Node = Get-ClusterNode -Name $NodeName -Cluster $Server -ErrorAction Stop
+    Write-Log "[SQL][$Server] Cluster node '$NodeName' state before resume: $($Node.State)" 'DEBUG' -Code 'cluster.resume.before'
+    if ([string]$Node.State -eq 'Paused') {
+        $null = Invoke-Timed "Resume-ClusterNode $NodeName -Failback NoFailback" { Resume-ClusterNode -Name $NodeName -Cluster $Server -Failback NoFailback -ErrorAction Stop }
+        $Node = Get-ClusterNode -Name $NodeName -Cluster $Server -ErrorAction Stop
+    }
+    if ([string]$Node.State -ne 'Up') { throw "Cluster node '$NodeName' state is $($Node.State) after resume." }
+    $St.SqlPaused = $false
+    Add-Timeline $St 'cluster.resumed'
+    Write-Log "[SQL][$Server] Cluster node '$NodeName' resumed (Up). Roles were NOT failed back."
+}
+
+# Before the reboot: health gate -> fail over AGs this node is primary for ->
+# pause + drain the cluster node. Any problem throws (the caller aborts the run).
+function Enter-SqlMaintenance {
+    param([string]$Server, $St)
+    $Tag = "[SQL][$Server]"
+
+    $Ags = @(Invoke-SqlQuery -Name 'local-ags' -Instance $St.SqlInstance -Query $SqlQueryLocalAgs)
+    $St.SqlAgs = @($Ags | ForEach-Object { [string]$_.ag_name })
+    Write-Log "$Tag Instance $($St.SqlInstance) hosts $($Ags.Count) AG(s): $($St.SqlAgs -join ', ')" 'DEBUG' -Code 'sql.ags' -Data ([ordered]@{ ags = $Ags })
+    if ($Ags.Count -eq 0) { Write-Log "$Tag No availability groups found on instance $($St.SqlInstance)." 'WARN' }
+
+    # 1. Health gate: every AG on this node must be HEALTHY (seen from its primary)
+    foreach ($Ag in $Ags) {
+        $Health = Get-AgHealthForRow -AgRow $Ag
+        if ([string]$Ag.primary_replica) {
+            Write-AgDiagnostics -Instance (Resolve-SqlInstance ([string]$Ag.primary_replica)) -AgName ([string]$Ag.ag_name) -Label 'health gate'
+        }
+        if ($Health -ne 'HEALTHY') {
+            throw "$Tag AG '$($Ag.ag_name)' is $Health (not HEALTHY) - not touching this node."
+        }
+        Write-Log "$Tag AG '$($Ag.ag_name)': local role $($Ag.local_role), AG health HEALTHY."
+    }
+
+    # 2. Cluster gate: every OTHER cluster node must be Up
+    $NodeName = Get-ClusterNodeName $Server
+    if ($ClusterModuleOk) {
+        Write-ClusterDiagnostics -Server $Server -Label 'before maintenance'
+        $AllNodes = @(Invoke-Timed "Get-ClusterNode (all) via $Server" { Get-ClusterNode -Cluster $Server -ErrorAction Stop })
+        $Others = @($AllNodes | Where-Object { $_.Name -ne $NodeName -and [string]$_.State -ne 'Up' })
+        if ($Others.Count -gt 0) {
+            throw "$Tag Other cluster node(s) not Up: $(($Others | ForEach-Object { "$($_.Name)=$($_.State)" }) -join ', ') - not touching this node."
+        }
+        Write-Log "$Tag Cluster gate passed: all $($AllNodes.Count - 1) other node(s) Up." 'DEBUG' -Code 'cluster.gate'
+    }
+
+    # 3. Fail over every AG where this node is PRIMARY, from SQL (not from the cluster)
+    $FailoverSw    = New-Stopwatch
+    $FailoverCount = 0
+    foreach ($Ag in @($Ags | Where-Object { [string]$_.local_role -eq 'PRIMARY' })) {
+        $AgName   = [string]$Ag.ag_name
+        $Local    = [string]$Ag.local_replica
+        $Replicas = @(Invoke-SqlQuery -Name 'ag-replicas' -Instance $St.SqlInstance -Query $SqlQueryAgReplicas -Parameters @{ ag = $AgName })
+
+        $Candidates = New-Object System.Collections.Generic.List[object]
+        foreach ($R in $Replicas) {
+            $Why = @()
+            if ([string]$R.replica_server_name -eq $Local)                      { $Why += 'this node' }
+            if ([string]$R.availability_mode_desc -ne 'SYNCHRONOUS_COMMIT')     { $Why += "mode $($R.availability_mode_desc)" }
+            if ([string]$R.synchronization_health_desc -ne 'HEALTHY')           { $Why += "health $($R.synchronization_health_desc)" }
+            if ([string]$R.connected_state_desc -ne 'CONNECTED')                { $Why += "connection $($R.connected_state_desc)" }
+            if ($Why.Count -eq 0) { $Candidates.Add($R) }
+            Write-Log "$Tag AG '$AgName' replica $($R.replica_server_name): $(if ($Why.Count) { 'not a target (' + ($Why -join ', ') + ')' } else { 'failover candidate' })" 'DEBUG' -Code 'sql.failover.candidate'
+        }
+
+        $Target = $null
+        foreach ($C in $Candidates) {
+            $CandidateInstance = Resolve-SqlInstance ([string]$C.replica_server_name)
+            try {
+                $Ready = @(Invoke-SqlQuery -Name 'failover-ready' -Instance $CandidateInstance -Query $SqlQueryFailoverReady -Parameters @{ ag = $AgName }) | Select-Object -First 1
+                Write-Log "$Tag AG '$AgName': $CandidateInstance failover-ready databases $($Ready.ready)/$($Ready.total)" 'DEBUG' -Code 'sql.failover.ready'
+                if ($null -ne $Ready -and [int]$Ready.total -eq [int]$Ready.ready) { $Target = $CandidateInstance; break }
+                Write-Log "$Tag AG '$AgName': $CandidateInstance not failover-ready ($($Ready.ready)/$($Ready.total) databases)." 'WARN'
+            } catch {
+                Write-Log "$Tag AG '$AgName': cannot query $CandidateInstance ($(Get-InnermostMessage $_.Exception))." 'WARN'
+            }
+        }
+        if (-not $Target) {
+            throw "$Tag AG '$AgName': no synchronous, healthy, failover-ready secondary - cannot move the primary off this node."
+        }
+
+        if ($DryRun) {
+            Write-Log "[DRY-RUN]$Tag Would fail over AG '$AgName' to $Target."
+            continue
+        }
+
+        Write-Log "$Tag Failing over AG '$AgName' to $Target..."
+        Add-Timeline $St 'sql.failover.start' "AG $AgName -> $Target"
+        $AgSw = New-Stopwatch
+        $Escaped = $AgName.Replace(']', ']]')
+        Invoke-SqlQuery -Name 'ag-failover' -Instance $Target -Query "ALTER AVAILABILITY GROUP [$Escaped] FAILOVER;" -TimeoutSeconds 600 -NonQuery
+        $AlterMs = $AgSw.ElapsedMilliseconds
+
+        $Deadline = (Get-Date).AddMinutes(5)
+        $Role = ''
+        $Poll = 0
+        while ((Get-Date) -lt $Deadline) {
+            $Poll++
+            try {
+                $Row  = @(Invoke-SqlQuery -Name 'local-role' -Instance $Target -Query $SqlQueryLocalRole -Parameters @{ ag = $AgName }) | Select-Object -First 1
+                $Role = if ($Row) { [string]$Row.role_desc } else { '' }
+            } catch { $Role = "query failed: $(Get-InnermostMessage $_.Exception)" }
+            Write-Log "$Tag AG '$AgName' role check #${Poll} on ${Target}: '$Role'" 'TRACE' -Code 'sql.failover.poll'
+            if ($Role -eq 'PRIMARY') { break }
+            Start-Sleep -Seconds 5
+        }
+        if ($Role -ne 'PRIMARY') { throw "$Tag AG '$AgName': failover to $Target not confirmed (role: '$Role')." }
+        Add-Timeline $St 'sql.failover.done' "AG $AgName now PRIMARY on $Target (ALTER $AlterMs ms, confirmed after $($AgSw.ElapsedMilliseconds) ms)"
+        Write-Log "$Tag AG '$AgName' is now PRIMARY on $Target."
+        Write-AgDiagnostics -Instance $Target -AgName $AgName -Label 'after failover'
+        $FailoverCount++
+    }
+    if ($FailoverCount -gt 0) { $St.Timing['FailoverSeconds'] = [math]::Round($FailoverSw.Elapsed.TotalSeconds) }
+
+    # 4. Pause the cluster node and drain whatever roles are still on it
+    if (-not $ClusterModuleOk) {
+        Write-Log "[DRY-RUN]$Tag FailoverClusters module missing - cluster pause not simulated." 'WARN'
+        return
+    }
+    $Node = Get-ClusterNode -Name $NodeName -Cluster $Server -ErrorAction Stop
+    if ($DryRun) {
+        Write-Log "[DRY-RUN]$Tag Would pause cluster node '$NodeName' (currently $($Node.State)) and drain its roles."
+        return
+    }
+    Write-Log "$Tag Pausing cluster node '$NodeName' and draining roles..."
+    $St.SqlPaused = $true     # set first, so the caller resumes the node if anything below fails
+    $PauseSw = New-Stopwatch
+    $null = Invoke-Timed "Suspend-ClusterNode $NodeName -Drain -Wait" { Suspend-ClusterNode -Name $NodeName -Cluster $Server -Drain -Wait -ErrorAction Stop }
+    $St.Timing['ClusterPauseSeconds'] = [math]::Round($PauseSw.Elapsed.TotalSeconds)
+    $Node = Get-ClusterNode -Name $NodeName -Cluster $Server -ErrorAction Stop
+    Write-ClusterDiagnostics -Server $Server -Label 'after pause'
+    if ([string]$Node.State -ne 'Paused') { throw "$Tag Cluster node state after pause is $($Node.State)." }
+    if ($Node.DrainStatus -and [string]$Node.DrainStatus -ne 'Completed') { throw "$Tag Cluster drain status is $($Node.DrainStatus)." }
+    Add-Timeline $St 'cluster.paused' "drain $($Node.DrainStatus) in $($St.Timing['ClusterPauseSeconds']) s"
+    Write-Log "$Tag Cluster node '$NodeName' paused, roles drained."
+}
+
+# After the reboot: wait for the cluster service -> resume the node ->
+# wait until every AG on the node is HEALTHY again. Throws on timeout.
+function Exit-SqlMaintenance {
+    param([string]$Server, $St)
+    $Tag = "[SQL][$Server]"
+
+    if ($St.SqlPaused) {
+        $Sw        = New-Stopwatch
+        $Deadline  = (Get-Date).AddMinutes($RebootTimeoutMinutes)
+        $NodeState = 'Unknown'
+        $Poll      = 0
+        while ((Get-Date) -lt $Deadline) {
+            $Poll++
+            $NodeState = Get-ClusterNodeStateText -Server $Server
+            Write-Log "$Tag Cluster rejoin check #${Poll}: node state $NodeState" 'TRACE' -Code 'cluster.rejoin.poll'
+            if ($NodeState -in @('Paused', 'Up')) { break }
+            Start-Sleep -Seconds $PollIntervalSeconds
+        }
+        $St.Timing['ClusterRejoinSeconds'] = [math]::Round($Sw.Elapsed.TotalSeconds)
+        if ($NodeState -notin @('Paused', 'Up')) {
+            Write-ClusterDiagnostics -Server $Server -Label 'rejoin timeout'
+            throw "$Tag Cluster service did not rejoin (state: $NodeState)."
+        }
+        Add-Timeline $St 'cluster.rejoined' "state $NodeState after $($St.Timing['ClusterRejoinSeconds']) s"
+        Resume-SqlClusterNode -Server $Server -St $St
+        Write-ClusterDiagnostics -Server $Server -Label 'after resume'
+    }
+
+    $Pending  = @($St.SqlAgs)
+    $Sw       = New-Stopwatch
+    $Deadline = (Get-Date).AddMinutes($SqlSyncTimeoutMinutes)
+    $Poll     = 0
+    $LastRows = @{}
+    if ($Pending.Count -gt 0) { Write-Log "$Tag Waiting up to $SqlSyncTimeoutMinutes min for AG(s) to be HEALTHY: $($Pending -join ', ')" }
+    while ($Pending.Count -gt 0 -and (Get-Date) -lt $Deadline) {
+        $Poll++
+        $Ags = @()
+        try { $Ags = @(Invoke-SqlQuery -Name 'local-ags' -Instance $St.SqlInstance -Query $SqlQueryLocalAgs) }
+        catch { Write-Log "$Tag Resync check #${Poll}: instance not answering yet ($(Get-InnermostMessage $_.Exception))" 'TRACE' -Code 'sql.resync.poll' }
+        foreach ($Ag in $Ags) {
+            $AgName = [string]$Ag.ag_name
+            if ($Pending -notcontains $AgName) { continue }
+            $LastRows[$AgName] = $Ag
+            $Health = 'UNKNOWN'
+            try { $Health = Get-AgHealthForRow -AgRow $Ag }
+            catch { $Health = "UNKNOWN ($(Get-InnermostMessage $_.Exception))" }
+            Write-Log "$Tag Resync check #${Poll}: AG '$AgName' health $Health, local role $($Ag.local_role)" 'TRACE' -Code 'sql.resync.poll'
+            if ($Health -eq 'HEALTHY') {
+                Write-Log "$Tag AG '$AgName' is HEALTHY (local role $($Ag.local_role))."
+                Add-Timeline $St 'sql.ag.healthy' "AG $AgName after $([math]::Round($Sw.Elapsed.TotalSeconds)) s"
+                $Pending = @($Pending | Where-Object { $_ -ne $AgName })
+            } elseif ($Poll % 4 -eq 1 -and [string]$Ag.primary_replica) {
+                # About once a minute: queue sizes / per-database states while waiting
+                Write-AgDiagnostics -Instance (Resolve-SqlInstance ([string]$Ag.primary_replica)) -AgName $AgName -Label "resync check #$Poll"
+            }
+        }
+        if ($Pending.Count -gt 0) { Start-Sleep -Seconds $PollIntervalSeconds }
+    }
+    $St.Timing['AgResyncSeconds'] = [math]::Round($Sw.Elapsed.TotalSeconds)
+    if ($Pending.Count -gt 0) {
+        foreach ($AgName in $Pending) {
+            $Ag = $LastRows[$AgName]
+            if ($Ag -and [string]$Ag.primary_replica) {
+                Write-AgDiagnostics -Instance (Resolve-SqlInstance ([string]$Ag.primary_replica)) -AgName $AgName -Label 'resync timeout'
+            }
+        }
+        throw "$Tag AG(s) not HEALTHY within $SqlSyncTimeoutMinutes min: $($Pending -join ', ')"
+    }
+}
+
+# ------------------------------------------------------------------------------
+# Reboot
+# ------------------------------------------------------------------------------
+function Invoke-RemoteReboot {
+    param([string]$Server)
+    if ($DryRun) {
+        Write-Log "[DRY-RUN][Reboot][$Server] Would run: shutdown /r /f /t 5 /d $ShutdownReason /m \\$Server"
+        return
+    }
+    Write-Log "[Reboot][$Server] Initiating restart..."
+    $Sw = New-Stopwatch
+    $NetOut = net use "\\$Server\IPC$" 2>&1
+    Write-Log "[Reboot][$Server] net use IPC$ exit $LASTEXITCODE" 'DEBUG' -Code 'reboot.netuse' -Data ([ordered]@{ output = ($NetOut | Out-String).Trim() })
+    try {
+        $Out  = shutdown.exe /r /f /t 5 /d $ShutdownReason /c $ShutdownComment /m "\\$Server" 2>&1
+        $Code = $LASTEXITCODE
+    } finally {
+        $null = net use "\\$Server\IPC$" /delete /y 2>&1
+    }
+    Write-Log "[Reboot][$Server] shutdown.exe exit $Code after $($Sw.ElapsedMilliseconds) ms" 'DEBUG' -Code 'reboot.shutdown' -Data ([ordered]@{ command = "shutdown /r /f /t 5 /d $ShutdownReason /m \\$Server"; exit_code = $Code; output = ($Out | Out-String).Trim() })
+    if ($Code -ne 0) { throw "shutdown.exe exit code ${Code}: $(($Out | Out-String).Trim())" }
+}
+
+function Invoke-Wave {
+    param([string]$WaveName, [string[]]$Servers)
+
+    $Ctx.Wave = $WaveName
+    $WaveSw   = New-Stopwatch
+    $IsF5   = $WaveName -like $F5WaveTag
+    $IsSql  = $WaveName -like $SqlWaveTag
+    $Serial = $IsF5 -or $IsSql
+    $Steps  = @()
+    if ($IsSql) { $Steps += 'SQL AG maintenance' }
+    if ($IsF5)  { $Steps += 'F5 drain' }
+    $Mode = if ($Serial) { "$($Steps -join ' + '), one node at a time" } else { 'parallel' }
+    Write-Log "=== Starting wave '$WaveName' ($($Servers.Count) server(s), $Mode) ===" 'INFO' -Code 'wave.start' -Data ([ordered]@{ servers = $Servers; mode = $Mode })
+
+    $Batch = @{}
+    foreach ($Server in $Servers) {
+        $Ctx.Server = $Server
+        $St = $State[$Server]
+        $Drained = $false
+
+        try {
+            $Info = Get-ServerStatus -ComputerName $Server
+            if (-not ($ForceRebootAll -or $Info.NeedsReboot -eq $true)) {
+                $St.Action = 'Skipped (no reboot required)'
+                Write-Log "[Reboot][$Server] SKIPPED - no reboot required (NeedsReboot: $(Format-Flag $Info.NeedsReboot))." 'INFO' -Code 'server.skip'
+                continue
+            }
+
+            if ($IsSql) {
+                Add-Timeline $St 'sql.maintenance.enter'
+                Enter-SqlMaintenance -Server $Server -St $St
+                Add-Timeline $St 'sql.maintenance.ready'
+            }
+            if ($IsF5) { $Drained = Enter-F5Drain -Server $Server -St $St }
+
+            $St.PreBootTime = $Info.BootTime
+            $St.IssuedAt    = Get-Date
+            Invoke-RemoteReboot -Server $Server
+            $St.RebootIssued = -not $DryRun
+            $St.Action       = if ($DryRun) { 'DryRun (simulated)' } else { 'Reboot issued' }
+            if (-not $DryRun) {
+                $St.Timing['IssuedAt'] = $St.IssuedAt
+                Add-Timeline $St 'reboot.issued' "previous boot $(Format-Time $Info.BootTime)"
+            }
+        } catch {
+            $St.Action = 'Error'
+            $St.Error  = $_.Exception.Message
+            Write-LogError "[Reboot][$Server] ERROR: $($_.Exception.Message)" $_ 'ERROR' 'server.error'
+            if ($Drained) {
+                try { Exit-F5Drain -Server $Server -St $St }
+                catch { Write-LogError "[F5 RECOVERY][$Server] FAILED to restore health file: $($_.Exception.Message). NODE IS STILL OUT OF THE POOL." $_ }
+            }
+            if ($St.SqlPaused) {
+                try { Resume-SqlClusterNode -Server $Server -St $St }
+                catch { Write-LogError "[SQL][$Server] FAILED to resume cluster node: $($_.Exception.Message). NODE IS STILL PAUSED." $_ }
+            }
+            if ($IsSql) {
+                throw "Aborting: SQL node $Server could not be taken through maintenance safely ($($St.Error)). No further nodes touched."
+            }
+            continue
+        }
+
+        if ($DryRun) {
+            if ($Drained) { Exit-F5Drain -Server $Server -St $St }
+            if ($IsSql) { Write-Log "[DRY-RUN][SQL][$Server] Would wait for reboot, resume the cluster node and wait until all AGs are HEALTHY." }
+            continue
+        }
+
+        if ($Serial) {
+            # Finish this node completely before touching the next one.
+            # A timeout throws and aborts the run (the node stays drained/paused - it is down anyway).
+            Write-Log "[$Server] Waiting for confirmed reboot before the next node..."
+            Wait-ServersRebooted -Targets @{ $Server = $St } -TimeoutMinutes $RebootTimeoutMinutes
+            $St.Action = 'Rebooted'
+
+            if ($IsSql) {
+                try { Exit-SqlMaintenance -Server $Server -St $St }
+                catch {
+                    Write-LogError "[SQL][$Server] $($_.Exception.Message)" $_
+                    throw "Aborting: $Server rebooted but SQL/cluster did not return to healthy; not touching further nodes."
+                }
+            }
+            if ($Drained) {
+                try { Exit-F5Drain -Server $Server -St $St }
+                catch {
+                    Write-LogError "[F5 RECOVERY][$Server] FAILED to restore health file: $($_.Exception.Message)" $_
+                    throw "Aborting: $Server rebooted but could not be returned to the F5 pool; not draining further nodes."
+                }
+                Write-Log "[F5][$Server] Waiting $F5MonitorSettleSeconds s for the F5 monitor to mark the node up..."
+                Start-Sleep -Seconds $F5MonitorSettleSeconds
+                Add-Timeline $St 'f5.settled'
+            }
+            Write-Log "[$Server] Node finished: $($St.Action)" 'DEBUG' -Code 'server.done' -Data ([ordered]@{ timing = $St.Timing })
+        } else {
+            $Batch[$Server] = $St
+        }
+    }
+    $Ctx.Server = ''
+
+    if ($Batch.Count -gt 0) {
+        Write-Log "Waiting for confirmed reboot of $($Batch.Count) server(s) in wave '$WaveName'..."
+        Wait-ServersRebooted -Targets $Batch -TimeoutMinutes $RebootTimeoutMinutes
+        foreach ($St in $Batch.Values) { $St.Action = 'Rebooted' }
+    } elseif (-not $Serial -and -not $DryRun) {
+        Write-Log "No servers were rebooted in wave '$WaveName'."
+    }
+    Write-Log "=== Wave '$WaveName' finished in $([math]::Round($WaveSw.Elapsed.TotalSeconds)) s ===" 'DEBUG' -Code 'wave.end'
+    $Ctx.Wave = ''
+}
+
+# ------------------------------------------------------------------------------
+# Environment of this run (sanitized in the bundle like everything else)
+# ------------------------------------------------------------------------------
+function Get-RunEnvironment {
+    $D = [ordered]@{}
+    $D.script_version = $ScriptVersion
+    $D.script_path    = $PSCommandPath
+    try { $D.script_sha256 = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash } catch { $D.script_sha256 = 'Unknown' }
+    try { $D.script_modified = (Get-Item -LiteralPath $PSCommandPath).LastWriteTime } catch {}
+    $D.ps_version     = "$($PSVersionTable.PSVersion)"
+    $D.ps_edition     = "$($PSVersionTable.PSEdition)"
+    $D.clr_version    = "$($PSVersionTable.CLRVersion)"
+    try { $D.dotnet_release = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -ErrorAction Stop).Release } catch {}
+    try {
+        $Os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        $D.os           = "$($Os.Caption) $($Os.Version)"
+        $D.os_last_boot = $Os.LastBootUpTime
+    } catch {}
+    $D.process_64bit    = [Environment]::Is64BitProcess
+    $D.host_name        = $env:COMPUTERNAME
+    $D.account          = "$env:USERDOMAIN\$env:USERNAME"
+    try { $D.elevated   = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch {}
+    $D.interactive      = [Environment]::UserInteractive
+    $D.ps_host          = $Host.Name
+    $D.language_mode    = "$($ExecutionContext.SessionState.LanguageMode)"
+    try { $D.execution_policy = "$(Get-ExecutionPolicy)" } catch {}
+    $D.culture          = (Get-Culture).Name
+    $D.timezone         = [TimeZoneInfo]::Local.Id
+    $D.utc_offset       = [TimeZoneInfo]::Local.GetUtcOffset((Get-Date)).ToString()
+    $D.pid              = $PID
+    return $D
+}
+
+# ------------------------------------------------------------------------------
+# Leak check over the bundle: no registered real name, IP or domain may remain.
+# Returns a hashtable "file: finding" -> count (findings name ALIASES only).
+# ------------------------------------------------------------------------------
+function Test-BundleForLeaks {
+    Update-AliasRegex
+    $Found = @{}
+    foreach ($File in @(Get-ChildItem -LiteralPath $BundleDir -File)) {
+        $Text = [System.IO.File]::ReadAllText($File.FullName)
+        $Hits = New-Object System.Collections.Generic.List[string]
+        if ($null -ne $script:AliasRegex) {
+            foreach ($M in $script:AliasRegex.Matches($Text)) {
+                $A = $AliasByName[$M.Value]
+                if ($M.Value -ieq $A) { continue }   # the alias text itself
+                $Hits.Add("real name of $A")
+            }
+        }
+        foreach ($M in $Ipv4Regex.Matches($Text)) { $Hits.Add('IPv4 address') }
+        foreach ($M in $Ipv6Regex.Matches($Text)) { $Hits.Add('IPv6 address') }
+        if ($null -ne $DomainRegex) { foreach ($M in $DomainRegex.Matches($Text)) { $Hits.Add('domain name') } }
+        foreach ($H in $Hits) {
+            $Key = "$($File.Name): $H"
+            $Found[$Key] = 1 + [int]$Found[$Key]
+        }
+    }
+    return $Found
+}
+
+# ------------------------------------------------------------------------------
+# Always runs at the end (also after an abort, a fatal error or Ctrl+C)
+# ------------------------------------------------------------------------------
+function Complete-Run {
+    $Ctx.Stage = 'FINAL'; $Ctx.Wave = ''; $Ctx.Server = ''
+    if (-not $script:RunCompleted) {
+        Write-Log "Run did not complete normally (abort before start, fatal error or Ctrl+C) - see the entries above." 'WARN' -Code 'run.incomplete'
+    }
+
+    # Every error PowerShell recorded, including the ones the script handled
+    try {
+        $Records = @($Error | Select-Object -First 300)
+        Write-Log "PowerShell error list holds $($Error.Count) record(s) (handled ones included); writing the newest $($Records.Count), oldest first." 'DEBUG' -Code 'run.errors'
+        for ($i = $Records.Count - 1; $i -ge 0; $i--) {
+            $R   = $Records[$i]
+            $Msg = if ($R -is [System.Management.Automation.ErrorRecord]) { "$($R.Exception.Message)" } else { "$R" }
+            $At  = if ($R -is [System.Management.Automation.ErrorRecord] -and $R.InvocationInfo) { "line $($R.InvocationInfo.ScriptLineNumber)" } else { '' }
+            Write-Log "[ErrorList #$i] $At $Msg" 'TRACE' -Code 'run.error.record' -Data ([ordered]@{ error_id = [string]$R.FullyQualifiedErrorId; category = [string]$R.CategoryInfo.Category })
+        }
+    } catch {}
+
+    $AliasCounts = (@($AliasRows | Group-Object -Property Kind | ForEach-Object { "$($_.Name)=$(@($_.Group | ForEach-Object { $_.Alias } | Select-Object -Unique).Count)" }) -join ', ')
+    Write-Log ("Run finished in {0:hh\:mm\:ss}. Exit code {1}. Aliases in use: {2}. Debug log write failures: {3}." -f $RunWatch.Elapsed, $script:ExitCode, $AliasCounts, $script:LogWriteErrors) 'INFO' -Code 'run.end'
+
+    # Alias map: LOCAL ONLY (real names)
+    try {
+        $AliasRows | Sort-Object -Property Alias, RealName | Export-Csv -LiteralPath $AliasMapPath -NoTypeInformation -Encoding UTF8
+    } catch { Write-Host "  Could not write the alias map: $($_.Exception.Message)" -ForegroundColor Red }
+
+    # Leak check, then zip only if clean
+    $Leaks = @{}
+    try { $Leaks = Test-BundleForLeaks } catch { $Leaks = @{ "leak check failed: $($_.Exception.Message)" = 1 } }
+    $Report = New-Object System.Collections.Generic.List[string]
+    $Report.Add("Sanitizer check $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') - script $ScriptVersion")
+    $Report.Add("Files scanned: $(@(Get-ChildItem -LiteralPath $BundleDir -File).Count). Checked for: $($AliasByName.Count) registered real name form(s), IPv4, IPv6, domain.")
+    if ($Leaks.Count -eq 0) {
+        $Report.Add('RESULT: CLEAN - no real names, IP addresses or domain found.')
+    } else {
+        $Report.Add('RESULT: FINDINGS - bundle NOT zipped. Review before sharing:')
+        foreach ($K in ($Leaks.Keys | Sort-Object)) { $Report.Add("  $K  (x$($Leaks[$K]))") }
+    }
+    try { [System.IO.File]::WriteAllText($LeakReportPath, ($Report -join "`r`n") + "`r`n", $LogEncoding) } catch {}
+
+    Write-Host ""
+    if ($Leaks.Count -eq 0) {
+        try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            if (Test-Path -LiteralPath $BundleZip) { Remove-Item -LiteralPath $BundleZip -Force }
+            [System.IO.Compression.ZipFile]::CreateFromDirectory($BundleDir, $BundleZip)
+            Write-Host "  Debug bundle (sanitized, safe to share): $BundleZip" -ForegroundColor Green
+        } catch {
+            Write-Host "  Could not zip the debug bundle: $($_.Exception.Message). Folder: $BundleDir" -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host "  SANITIZER FOUND POSSIBLE LEAKS - bundle NOT zipped. See $LeakReportPath" -ForegroundColor Red
+        foreach ($K in ($Leaks.Keys | Sort-Object)) { Write-Host "    $K (x$($Leaks[$K]))" -ForegroundColor Red }
+    }
+    Write-Host "  Real-name files (keep on this host):     $LocalDir" -ForegroundColor Gray
+    Write-Host ""
+}
+
+# ==============================================================================
+# START
+# ==============================================================================
+try {
+    Write-Log "=================================================================="
+    Write-Log "STAGED REBOOT CONTROLLER $ScriptVersion | Mode: $(if ($DryRun) { 'DRY-RUN (no changes)' } else { 'LIVE' }) | ForceRebootAll: $ForceRebootAll | LogLevel: $LogLevel"
+    Write-Log "=================================================================="
+    Write-Log "Run $RunId environment" 'DEBUG' -Code 'run.environment' -Data (Get-RunEnvironment)
+    Write-Log "Parameters and settings" 'DEBUG' -Code 'run.parameters' -Data ([ordered]@{
+        CsvPath = $CsvPath; Live = [bool]$Live; RebootAll = [bool]$RebootAll; Force = [bool]$Force
+        DomainSuffix = $DomainSuffix; OutputDir = $OutputDir; F5HealthRelPath = $F5HealthRelPath
+        RebootTimeoutMinutes = $RebootTimeoutMinutes; F5DrainSeconds = $F5DrainSeconds
+        F5MonitorSettleSeconds = $F5MonitorSettleSeconds; SqlSyncTimeoutMinutes = $SqlSyncTimeoutMinutes
+        ExpectedBuildsPath = $ExpectedBuildsPath
+        LogLevel = $LogLevel; ShutdownGraceSeconds = $ShutdownGraceSeconds; PollIntervalSeconds = $PollIntervalSeconds
+        ClockSkewToleranceMinutes = $ClockSkewToleranceMinutes; ShutdownReason = $ShutdownReason
+        BoundParameters = @($PSBoundParameters.Keys)
+    })
+
+    # --- Import CSV & build ordered target list ---
+    $Ctx.Stage = 'CSV'
+    Write-Log "Loading target hosts from $CsvPath..."
+    try { Write-Log "CSV file: $((Get-Item -LiteralPath $CsvPath).Length) bytes, modified $((Get-Item -LiteralPath $CsvPath).LastWriteTime), SHA256 $((Get-FileHash -LiteralPath $CsvPath -Algorithm SHA256).Hash)" 'DEBUG' -Code 'csv.file' } catch {}
+    $CsvData = @(Import-Csv -LiteralPath $CsvPath)
+    if ($CsvData.Count -eq 0) { Stop-Run "CSV file $CsvPath has no rows. Nothing was changed." }
+    $Columns = $CsvData[0].PSObject.Properties.Name
+    foreach ($Col in 'servername', 'wave') {
+        if ($Columns -notcontains $Col) { Stop-Run "CSV is missing required column '$Col'. Found: $($Columns -join ', '). Nothing was changed." }
+    }
+    $HasSqlInstanceColumn = $Columns -contains 'sqlinstance'
+    Write-Log "CSV: $($CsvData.Count) row(s), columns: $($Columns -join ', ')" 'DEBUG' -Code 'csv.loaded'
+
+    $State      = [ordered]@{}   # Server -> per-server state (case-insensitive keys)
+    $WaveGroups = @{}            # Wave   -> List[string] of servers, in CSV order
+
+    $RowNo = 1
+    foreach ($Row in $CsvData) {
+        $RowNo++                 # data rows start at line 2
+        $Server   = "$($Row.servername)".Trim()
+        $WaveName = "$($Row.wave)".Trim()
+        if (-not $Server) { Write-Log "[CSV] Line ${RowNo}: empty servername - skipped." 'DEBUG' -Code 'csv.skip'; continue }
+        # Alias BEFORE the name is logged anywhere (servers listed by IP get one too)
+        $IsIp = Test-IsIpAddress $Server
+        if ($IsIp) { $null = Register-Alias -Name $Server -Kind 'SRV' }
+        else { $null = Register-HostAlias -Name $Server -Kind 'SRV' }
+        if (-not $WaveName) { Write-Log "[CSV] '$Server' has no wave - skipped." 'WARN'; continue }
+        if ($IsIp -and $WaveName -like $SqlWaveTag) {
+            Stop-Run "CSV line ${RowNo}: '$Server' is an IP address in SQL_AG wave '$WaveName'. SQL_AG servers must be listed by name (the cluster node name is taken from it). Nothing was changed."
+        }
+        $Server = ConvertTo-Fqdn $Server
+        if ($State.Contains($Server)) {
+            Write-Log "[CSV] Duplicate '$Server' in wave '$WaveName' ignored (already in wave '$($State[$Server].Wave)')." 'WARN'
+            continue
+        }
+
+        # SQL instance for SQL_AG waves: optional column, default = default instance on the server
+        $SqlInstance = if ($HasSqlInstanceColumn) { "$($Row.sqlinstance)".Trim() } else { '' }
+        $SqlInstance = if ($SqlInstance) { Resolve-SqlInstance $SqlInstance } else { $Server }
+
+        $State[$Server] = [PSCustomObject]@{
+            Server       = $Server
+            Alias        = $AliasByName[$Server]
+            Wave         = $WaveName
+            Action       = 'Not reached'
+            Error        = $null
+            PreBootTime  = $null
+            IssuedAt     = $null
+            RebootIssued = $false
+            Verified     = $false
+            SqlInstance  = $SqlInstance
+            SqlAgs       = @()
+            SqlPaused    = $false
+            Timing       = [ordered]@{}
+            Timeline     = New-Object System.Collections.Generic.List[object]
+            LastPoll     = ''
+        }
+        if (-not $WaveGroups.ContainsKey($WaveName)) {
+            $WaveGroups[$WaveName] = New-Object System.Collections.Generic.List[string]
+        }
+        $WaveGroups[$WaveName].Add($Server)
+        Write-Log "[CSV] Line ${RowNo}: $Server -> wave '$WaveName'$(if ($WaveName -like $SqlWaveTag) { ", SQL instance $SqlInstance" })" 'DEBUG' -Code 'csv.row'
+    }
+
+    # Natural sort: Wave2 before Wave10
+    $SortedWaves = @($WaveGroups.Keys | Sort-Object { [regex]::Replace($_, '\d+', { $args[0].Value.PadLeft(10, '0') }) })
+    if ($State.Count -eq 0) { Stop-Run "CSV file $CsvPath contains no usable server rows. Nothing was changed." }
+
+    # The host running this script must never be in the list: rebooting it kills the run halfway
+    $SelfTargets = @($State.Keys | Where-Object { (Get-ShortName $_) -in @($env:COMPUTERNAME, 'localhost') -or $_ -in @('127.0.0.1', '::1') })
+    if ($SelfTargets.Count -gt 0) {
+        if ($Live) { Stop-Run "The CSV contains the host running this script ($($SelfTargets -join ', ')). Run the script from another host or remove that line. Nothing was changed." }
+        Write-Log "The CSV contains the host running this script ($($SelfTargets -join ', ')). A LIVE run will refuse to start." 'WARN'
+    }
+
+    # --- Expected builds (optional): OS build number -> UBR this month's update must reach ---
+    $ExpectedBuilds = @{}
+    if ($ExpectedBuildsPath) {
+        $BuildRows = @(Import-Csv -LiteralPath $ExpectedBuildsPath)
+        if ($BuildRows.Count -eq 0 -or @($BuildRows[0].PSObject.Properties.Name) -notcontains 'build') {
+            Stop-Run "Expected builds file $ExpectedBuildsPath needs columns 'os,build' and at least one row. Nothing was changed."
+        }
+        $Line = 1
+        foreach ($R in $BuildRows) {
+            $Line++
+            $Text = "$($R.build)".Trim()
+            if (-not $Text) { continue }
+            if ($Text -notmatch '^(?:10\.0\.)?(\d{4,6})\.(\d+)$') {
+                Stop-Run "Expected builds file line ${Line}: build '$Text' is not like 20348.2762. Nothing was changed."
+            }
+            $B = [int]$Matches[1]
+            if ($ExpectedBuilds.ContainsKey($B)) { Stop-Run "Expected builds file line ${Line}: build $B is listed twice. Nothing was changed." }
+            $ExpectedBuilds[$B] = [PSCustomObject]@{ Ubr = [int]$Matches[2]; Label = "$($R.os)".Trim() }
+        }
+        if ($ExpectedBuilds.Count -eq 0) { Stop-Run "Expected builds file $ExpectedBuildsPath has no build values. Nothing was changed." }
+        foreach ($B in ($ExpectedBuilds.Keys | Sort-Object)) {
+            Write-Log "Expected build: $($ExpectedBuilds[$B].Label) -> 10.0.$B.$($ExpectedBuilds[$B].Ubr) or newer" 'INFO' -Code 'build.expected'
+        }
+    } else {
+        Write-Log "No -ExpectedBuildsPath: each server's build is compared with the newest build of the same Windows version in this run." 'INFO' -Code 'build.fleet'
+    }
+
+    # --- SQL_AG prerequisites ---
+    $HasSqlWaves = @($SortedWaves | Where-Object { $_ -like $SqlWaveTag }).Count -gt 0
+    if ($HasSqlWaves) {
+        try {
+            Import-Module FailoverClusters -ErrorAction Stop
+            $ClusterModuleOk = $true
+            $Mod = Get-Module FailoverClusters | Select-Object -First 1
+            Write-Log "FailoverClusters module loaded (version $($Mod.Version.Major).$($Mod.Version.Minor))." 'DEBUG' -Code 'prereq.cluster'
+        } catch {
+            Write-Log "FailoverClusters module import failed: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'prereq.cluster.error'
+        }
+        if (-not $ClusterModuleOk) {
+            if ($Live) {
+                Stop-Run "SQL_AG waves need the FailoverClusters PowerShell module (RSAT: Failover Clustering Tools) on this host. Aborted - nothing was changed."
+            }
+            Write-Log "FailoverClusters module not found - cluster steps cannot be simulated, and a LIVE run will refuse to start." 'WARN'
+        }
+    }
+
+    # ------------------------------------------------------------------------------
+    # Safety gate: show the plan (real names + aliases); a LIVE run must be
+    # confirmed by typing REBOOT (or -Force for unattended runs).
+    # ------------------------------------------------------------------------------
+    $Ctx.Stage = 'PLAN'
+    Write-Host ""
+    foreach ($W in $SortedWaves) {
+        $Tag = ''
+        if ($W -like $SqlWaveTag) { $Tag += ' [SQL AG]' }
+        if ($W -like $F5WaveTag)  { $Tag += ' [F5 drain]' }
+        Write-Host ("  {0,-32} {1}" -f "$W$Tag", (($WaveGroups[$W] | ForEach-Object { "$_ ($($State[$_].Alias))" }) -join ', '))
+        Write-Log "Plan: wave '$W'$Tag -> $($WaveGroups[$W] -join ', ')" 'DEBUG' -Code 'plan.wave'
+    }
+    Write-Host "  Servers: $($State.Count) | Waves: $($SortedWaves.Count) | Reboot: $(if ($ForceRebootAll) { 'ALL servers (-RebootAll)' } else { 'only servers with a pending reboot' })"
+    Write-Host ""
+
+    if (-not $Live) {
+        Write-Host "  DRY-RUN: nothing will be changed. Add -Live to actually reboot (Get-Help $($MyInvocation.MyCommand.Name) -Examples)." -ForegroundColor Cyan
+        Write-Host ""
+    } else {
+        Write-Host "  *** LIVE RUN - THE SERVERS ABOVE WILL BE REBOOTED ***" -ForegroundColor Red
+        if ($HasSqlWaves) { Write-Host "  *** SQL_AG waves: availability groups WILL BE FAILED OVER and cluster nodes paused ***" -ForegroundColor Red }
+        Write-Host ""
+        if (-not $Force) {
+            if (-not [Environment]::UserInteractive) {
+                Stop-Run "LIVE run needs -Force when running unattended. Aborted - nothing was changed."
+            }
+            $Answer = $null
+            try { $Answer = Read-Host "  Type REBOOT (capitals) to continue, anything else aborts" } catch {}
+            if ($Answer -cne 'REBOOT') {
+                Stop-Run "LIVE run not confirmed. Aborted - nothing was changed." 'WARN'
+            }
+        }
+        Write-Log "LIVE run confirmed by $env:USERDOMAIN\$env:USERNAME$(if ($Force) { ' (-Force, no prompt)' })."
+    }
+
+    # ==============================================================================
+    # STAGE 1: Pre-Check
+    # ==============================================================================
+    $Ctx.Stage = 'STAGE1'
+    $StageSw = New-Stopwatch
+    Write-Log "=== STAGE 1: Pre-Check for $($State.Count) target server(s) ==="
+    $PreData = @{}
+    $PreSql  = @{}
+    foreach ($Server in @($State.Keys)) {
+        $Ctx.Server = $Server
+        $St = $State[$Server]
+        $Dns = Get-DnsSummary -ComputerName $Server
+        Write-Log "[Pre-Check][$Server] DNS: $(if ($Dns.ok) { "$($Dns.ipv4_count) IPv4 / $($Dns.ipv6_count) IPv6 address(es)" } else { "FAILED - $($Dns.error)" }) in $($Dns.ms) ms" 'DEBUG' -Code 'server.dns' -Data $Dns
+        try {
+            $Info = Get-ServerStatus -ComputerName $Server
+            $PreData[$Server] = $Info
+            Write-Log "[Pre-Check][$Server] ONLINE | Build: $($Info.BuildVer) [$($Info.OsName)] | LastBoot: $($Info.LastBoot) | Uptime: $($Info.Uptime) | NeedsReboot: $(Format-Flag $Info.NeedsReboot) $(if ($Info.PendingReasons) { "($($Info.PendingReasons))" })"
+            Write-RebootEvents -Server $Server -Since (Get-Date).AddDays(-2) -Max 15 -Label 'pre-check, last 48 h'
+            if ($St.Wave -like $SqlWaveTag) {
+                $PreSql[$Server] = Get-SqlAgSummary -Instance $St.SqlInstance
+                $Level = if ($PreSql[$Server].AllHealthy) { 'INFO' } else { 'WARN' }
+                Write-Log "[Pre-Check][$Server] SQL $($St.SqlInstance) | Cluster node: $(Get-ClusterNodeStateText -Server $Server) | $($PreSql[$Server].Text)" $Level
+                Write-SqlNodeDiagnostics -Server $Server -St $St -Label 'pre-check'
+            }
+        } catch {
+            $PreData[$Server] = $null
+            Write-LogError "[Pre-Check][$Server] UNREACHABLE / SMB ERROR: $($_.Exception.Message)" $_ 'WARN' 'precheck.error'
+        }
+    }
+    $Ctx.Server = ''
+    Write-Log "Stage 1 took $([math]::Round($StageSw.Elapsed.TotalSeconds)) s" 'DEBUG' -Code 'stage.end'
+
+    # ==============================================================================
+    # STAGE 2: Execute waves (an abort here still lets Stage 3/4 run)
+    # ==============================================================================
+    $Ctx.Stage = 'STAGE2'
+    $StageSw.Restart()
+    Write-Log "=== STAGE 2: Executing $($SortedWaves.Count) wave(s): $($SortedWaves -join ' -> ') ==="
+    $AbortReason = $null
+    try {
+        foreach ($WaveName in $SortedWaves) {
+            Invoke-Wave -WaveName $WaveName -Servers $WaveGroups[$WaveName].ToArray()
+        }
+    } catch {
+        $AbortReason = $_.Exception.Message
+        Write-LogError "RUN ABORTED: $AbortReason" $_ 'ERROR' 'run.abort'
+        Write-Log "Remaining servers/waves were NOT processed. Continuing to post-check and report." 'ERROR'
+        $Ctx.Wave = ''; $Ctx.Server = ''
+    }
+    Write-Log "Stage 2 took $([math]::Round($StageSw.Elapsed.TotalSeconds)) s" 'DEBUG' -Code 'stage.end'
+
+    # ==============================================================================
+    # STAGE 3: Post-Check & CSV report
+    # ==============================================================================
+    $Ctx.Stage = 'STAGE3'
+    $StageSw.Restart()
+    Write-Log "=== STAGE 3: Post-Check verification & CSV report ==="
+    $PostData = @{}
+    $Summary = @(foreach ($St in $State.Values) {
+        $Server = $St.Server
+        $Ctx.Server = $Server
+        $Pre    = $PreData[$Server]
+
+        $Post = $null
+        $PostError = $null
+        try { $Post = Get-ServerStatus -ComputerName $Server }
+        catch {
+            $PostError = $_.Exception.Message
+            Write-Log "[Post-Check][$Server] status failed" 'DEBUG' -Code 'postcheck.error' -Data (Get-ErrorDetail $_)
+        }
+        $PostData[$Server] = $Post
+
+        $F5State = ''
+        if ($St.Wave -like $F5WaveTag) {
+            if ($null -eq $Post) {
+                $F5State = 'Unknown'
+            } else {
+                $P = Get-F5Paths -Server $Server
+                $F5State = if (Test-Path -LiteralPath $P.Health) { 'InPool' }
+                           elseif (Test-Path -LiteralPath $P.Backup) { 'DRAINED' }
+                           else { 'NoHealthFile' }
+            }
+        }
+
+        $ClusterState = ''
+        $SqlAfter     = $null
+        $SqlAttention = $false
+        if ($St.Wave -like $SqlWaveTag -and $null -ne $Post) {
+            $ClusterState = Get-ClusterNodeStateText -Server $Server
+            $SqlAfter     = Get-SqlAgSummary -Instance $St.SqlInstance
+            $SqlAttention = (-not $SqlAfter.AllHealthy) -or ($ClusterModuleOk -and $ClusterState -ne 'Up')
+            Write-SqlNodeDiagnostics -Server $Server -St $St -Label 'post-check'
+        }
+
+        if ($St.RebootIssued -and $null -ne $Post) {
+            Write-RebootEvents -Server $Server -Since $St.IssuedAt.AddMinutes(-10) -Max 40 -Label 'around the reboot'
+        }
+
+        $Status = if ($null -eq $Post) { 'Unreachable' }
+                  elseif ($St.RebootIssued) {
+                      if (Test-RebootCompleted -Status $Post -IssuedAt $St.IssuedAt -PreBootTime $St.PreBootTime) { 'Rebooted' }
+                      else { 'NOT REBOOTED' }
+                  }
+                  else { 'Online (not rebooted)' }
+
+        $Level = if (($Status -in @('Rebooted', 'Online (not rebooted)')) -and ($F5State -ne 'DRAINED') -and -not $SqlAttention) { 'INFO' } else { 'WARN' }
+        if ($Post) {
+            $Extra = ''
+            if ($F5State) { $Extra += " | F5: $F5State" }
+            if ($SqlAfter) { $Extra += " | Cluster node: $ClusterState | SQL: $($SqlAfter.Text)" }
+            Write-Log "[Post-Check][$Server] $Status | Action: $($St.Action) | Build: $(if ($Pre) { $Pre.BuildVer } else { 'Unknown' }) -> $($Post.BuildVer) | LastBoot: $(if ($Pre) { $Pre.LastBoot } else { 'Unknown' }) -> $($Post.LastBoot) | StillNeedsReboot: $(Format-Flag $Post.NeedsReboot)$Extra" $Level
+        } else {
+            Write-Log "[Post-Check][$Server] UNREACHABLE: $PostError" 'WARN'
+        }
+
+        $T = $St.Timing
+        [PSCustomObject]@{
+            Wave                   = $St.Wave
+            Server                 = $Server
+            Alias                  = $St.Alias
+            Status                 = $Status
+            Action                 = $St.Action
+            F5State                = $F5State
+            ClusterNodeState       = $ClusterState
+            SqlBefore              = if ($PreSql.ContainsKey($Server)) { $PreSql[$Server].Text } else { '' }
+            SqlAfter               = if ($SqlAfter) { $SqlAfter.Text } else { '' }
+            SqlAttention           = $SqlAttention
+            VersionBefore          = if ($Pre) { $Pre.BuildVer } else { 'Unknown' }
+            VersionAfter           = if ($Post) { $Post.BuildVer } else { 'Unknown' }
+            OsName                 = if ($Post) { $Post.OsName } elseif ($Pre) { $Pre.OsName } else { 'Unknown' }
+            BuildCheck             = ''     # filled in below, once all servers are known
+            ExpectedBuild          = ''
+            BuildAttention         = $false
+            LastBootBefore         = if ($Pre) { $Pre.LastBoot } else { 'Unknown' }
+            LastBootAfter          = if ($Post) { $Post.LastBoot } else { 'N/A' }
+            UptimeBefore           = if ($Pre) { $Pre.Uptime } else { 'Unknown' }
+            UptimeAfter            = if ($Post) { $Post.Uptime } else { 'N/A' }
+            NeedsRebootBefore      = if ($Pre) { Format-Flag $Pre.NeedsReboot } else { 'Unknown' }
+            StillNeedsReboot       = if ($Post) { Format-Flag $Post.NeedsReboot } else { 'Unknown' }
+            PendingReasonsAfter    = if ($Post) { $Post.PendingReasons } else { '' }
+            RebootIssuedAt         = if ($T['IssuedAt']) { Format-Time $T['IssuedAt'] } else { '' }
+            ObservedDownAt         = if ($T['ObservedDownAt']) { Format-Time $T['ObservedDownAt'] } else { '' }
+            ObservedUpAt           = if ($T['ObservedUpAt']) { Format-Time $T['ObservedUpAt'] } else { '' }
+            VerifiedAt             = if ($T['VerifiedAt']) { Format-Time $T['VerifiedAt'] } else { '' }
+            SecondsIssuedToBoot    = Get-SecondsBetween $T['IssuedAt'] $T['BootTimeAfter']
+            SecondsIssuedToVerified = Get-SecondsBetween $T['IssuedAt'] $T['VerifiedAt']
+            SecondsObservedDown    = Get-SecondsBetween $T['ObservedDownAt'] $T['ObservedUpAt']
+            FailoverSeconds        = $T['FailoverSeconds']
+            ClusterPauseSeconds    = $T['ClusterPauseSeconds']
+            ClusterRejoinSeconds   = $T['ClusterRejoinSeconds']
+            AgResyncSeconds        = $T['AgResyncSeconds']
+            Error                  = (@($St.Error, $PostError) | Where-Object { $_ }) -join ' | '
+        }
+    })
+    $Ctx.Server = ''
+
+    # --- Build check: does every server run the latest build after the updates? ---
+    # Baseline per Windows build number (20348 = Server 2022, ...): the expected
+    # builds file, or else the newest UBR of that build among the servers of this run.
+    $FleetMax   = @{}
+    $FleetCount = @{}
+    foreach ($P in $PostData.Values) {
+        if ($null -eq $P -or $null -eq $P.OsBuild) { continue }
+        $FleetCount[$P.OsBuild] = 1 + [int]$FleetCount[$P.OsBuild]
+        if (-not $FleetMax.ContainsKey($P.OsBuild) -or $P.OsUbr -gt $FleetMax[$P.OsBuild]) { $FleetMax[$P.OsBuild] = $P.OsUbr }
+    }
+    # One baseline table either way: build number -> expected UBR (+ note for the report)
+    $Baseline = @{}
+    if ($ExpectedBuilds.Count -gt 0) {
+        foreach ($B in $ExpectedBuilds.Keys) { $Baseline[$B] = [PSCustomObject]@{ Ubr = $ExpectedBuilds[$B].Ubr; Note = '' } }
+    } else {
+        foreach ($B in ($FleetMax.Keys | Sort-Object)) {
+            $Baseline[$B] = [PSCustomObject]@{ Ubr = $FleetMax[$B]; Note = " (newest of $($FleetCount[$B]) in this run)" }
+            Write-Log "[Build] Newest build in this run for Windows build $B : 10.0.$B.$($FleetMax[$B]) ($($FleetCount[$B]) server(s))" 'INFO' -Code 'build.fleet.max'
+        }
+    }
+    foreach ($Row in $Summary) {
+        $Ctx.Server = $Row.Server
+        $P        = $PostData[$Row.Server]
+        $St       = $State[$Row.Server]
+        $Base     = if ($null -ne $P -and $null -ne $P.OsBuild) { $Baseline[$P.OsBuild] } else { $null }
+        $Expected = if ($Base) { "10.0.$($P.OsBuild).$($Base.Ubr)$($Base.Note)" } else { '' }
+        $Check    = if ($null -eq $P)               { 'Unknown (unreachable)' }
+                    elseif ($null -eq $P.OsBuild)   { 'Unknown (build not readable)' }
+                    elseif ($null -eq $Base)        { "NO BASELINE (build $($P.OsBuild) not in the expected builds file)" }
+                    elseif ($P.OsUbr -ge $Base.Ubr) { 'OK' }
+                    else                            { 'BEHIND' }
+        # Not rebooted yet and a reboot is still pending: the new build only shows after the reboot
+        # (a missing baseline or unreadable build is never explained by that)
+        $Explained = ($Check -eq 'BEHIND') -and -not $St.RebootIssued -and $P.NeedsReboot -eq $true
+        $Row.BuildAttention = ($null -ne $P) -and ($Check -ne 'OK') -and -not $Explained
+        if ($Explained) { $Check += ' - reboot pending' }
+        $Row.BuildCheck     = $Check
+        $Row.ExpectedBuild  = $Expected
+
+        $Level = if ($Row.BuildAttention) { 'WARN' } else { 'INFO' }
+        $Msg   = "[Build][$($Row.Server)] $($Row.VersionAfter) [$($Row.OsName)] -> $Check"
+        if ($Expected -and $Check -ne 'OK') { $Msg += " | expected $Expected" }
+        Write-Log $Msg $Level -Code 'build.check' -Data ([ordered]@{
+            check = $Check; expected = $Expected; before = $Row.VersionBefore; after = $Row.VersionAfter
+            source = if ($P) { $P.BuildSource } else { '' }; changed = ($Row.VersionBefore -ne $Row.VersionAfter)
+        })
+    }
+    $Ctx.Server = ''
+
+    # Report with real names stays local; the bundle gets a sanitized copy without the real-name column
+    $Summary | Export-Csv -LiteralPath $ReportPath -NoTypeInformation -Encoding UTF8
+    $Summary | ForEach-Object {
+        $Safe = [ordered]@{}
+        foreach ($P in $_.PSObject.Properties) {
+            if ($P.Name -eq 'Alias') { continue }
+            $Safe[$P.Name] = if ($P.Value -is [string]) { Protect-Text $P.Value } else { $P.Value }
+        }
+        [PSCustomObject]$Safe
+    } | Export-Csv -LiteralPath $BundleReportPath -NoTypeInformation -Encoding UTF8
+    Write-Log "Stage 3 took $([math]::Round($StageSw.Elapsed.TotalSeconds)) s" 'DEBUG' -Code 'stage.end'
+
+    # ==============================================================================
+    # STAGE 4: Summary
+    # ==============================================================================
+    $Ctx.Stage = 'STAGE4'
+    $Total        = $Summary.Count
+    $Rebooted     = @($Summary | Where-Object { $_.Status -eq 'Rebooted' }).Count
+    $NotRebooted  = @($Summary | Where-Object { $_.Status -eq 'NOT REBOOTED' }).Count
+    $Unreachable  = @($Summary | Where-Object { $_.Status -eq 'Unreachable' }).Count
+    $Skipped      = @($Summary | Where-Object { $_.Action -like 'Skipped*' }).Count
+    $Errors       = @($Summary | Where-Object { $_.Action -eq 'Error' }).Count
+    $NotReached   = @($Summary | Where-Object { $_.Action -eq 'Not reached' }).Count
+    $StillPending = @($Summary | Where-Object { $_.StillNeedsReboot -eq 'True' }).Count
+    $StillDrained = @($Summary | Where-Object { $_.F5State -eq 'DRAINED' })
+    $SqlProblems  = @($Summary | Where-Object { $_.SqlAttention -eq $true })
+    $BuildOk       = @($Summary | Where-Object { $_.BuildCheck -eq 'OK' }).Count
+    $BuildProblems = @($Summary | Where-Object { $_.BuildAttention -eq $true })
+
+    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count
+
+    # Per-server timelines (debug log only)
+    foreach ($St in $State.Values) {
+        if ($St.Timeline.Count -gt 0) {
+            Write-Log "[Timeline][$($St.Server)] $($St.Timeline.Count) step(s), action $($St.Action)" 'DEBUG' -Code 'server.timeline' -Data ([ordered]@{ timing = $St.Timing; steps = $St.Timeline })
+        }
+    }
+
+    Write-Log "=================================================================="
+    Write-Log "                 STAGE 4: EXECUTION SUMMARY REPORT                "
+    Write-Log "=================================================================="
+    Write-Log "  Mode                           : $(if ($DryRun) { 'DRY-RUN (no changes made)' } else { 'LIVE' })"
+    Write-Log "  Total target servers           : $Total"
+    Write-Log "  Rebooted (boot time verified)  : $Rebooted"
+    Write-Log "  Reboot issued but NOT verified : $NotRebooted"
+    Write-Log "  Unreachable at post-check      : $Unreachable"
+    Write-Log "  Skipped (no reboot required)   : $Skipped"
+    Write-Log "  Errors before/at reboot        : $Errors"
+    Write-Log "  Not reached (run aborted)      : $NotReached"
+    Write-Log "  Still flagged pending reboot   : $StillPending"
+    Write-Log "  F5 nodes still DRAINED         : $($StillDrained.Count)"
+    Write-Log "  SQL nodes needing attention    : $($SqlProblems.Count)"
+    Write-Log "  Latest build installed (OK)    : $BuildOk  (baseline: $(if ($ExpectedBuilds.Count -gt 0) { 'expected builds file' } else { 'newest build in this run' }))"
+    Write-Log "  Build BEHIND / not verified    : $($BuildProblems.Count)"
+    foreach ($S in $BuildProblems) {
+        Write-Log "  !! Build $($S.Server): $($S.VersionAfter) [$($S.OsName)] $($S.BuildCheck)$(if ($S.ExpectedBuild) { ", expected $($S.ExpectedBuild)" })" 'ERROR'
+    }
+    if ($StillDrained.Count -gt 0) {
+        Write-Log "  !! Restore health file manually on: $(($StillDrained | ForEach-Object { $_.Server }) -join ', ')" 'ERROR'
+    }
+    foreach ($S in $SqlProblems) {
+        Write-Log "  !! SQL $($S.Server): cluster node $($S.ClusterNodeState) | $($S.SqlAfter)" 'ERROR'
+    }
+    if ($AbortReason) { Write-Log "  !! Run aborted: $AbortReason" 'ERROR' }
+    Write-Log "------------------------------------------------------------------"
+    Write-Log "  RESULT: $(if ($NeedsAttention) { 'ATTENTION REQUIRED' } else { 'SUCCESS' })" $(if ($NeedsAttention) { 'ERROR' } else { 'INFO' })
+    Write-Log "  CSV report (real names) : $ReportPath"
+    Write-Log "  Debug log (sanitized)   : $LogPath"
+    Write-Log "=================================================================="
+
+    if ($NeedsAttention) { $ExitCode = 3 }
+    $RunCompleted = $true
+} catch {
+    if ($_.Exception -is [System.OperationCanceledException]) {
+        $ExitCode = 1
+    } else {
+        $ExitCode = 2
+        Write-LogError "FATAL: unexpected error: $($_.Exception.Message)" $_ 'ERROR' 'run.fatal'
+    }
+} finally {
+    Complete-Run
+}
+exit $ExitCode

@@ -1,0 +1,561 @@
+==============================================================================
+ Staged-Reboot.ps1  -  version 2.2.1
+ Monthly Windows Update automation: staged, verified reboot of servers in
+ waves, with F5 drain, SQL Server Always On maintenance, a check that the
+ latest build is installed, and sanitized debug logging.
+==============================================================================
+
+CONTENTS
+  1.  What the script does
+  2.  Files
+  3.  Requirements
+  4.  The CSV file
+  5.  Parameters
+  6.  How to run it
+  7.  What happens in each wave type
+  7a. Build check - is the latest update installed?
+  8.  Safety features
+  9.  Output: reports, logs, debug bundle
+  10. Exit codes
+  11. The summary report columns
+  12. When something goes wrong - manual recovery
+  13. Known limitations
+  14. Change history
+
+
+------------------------------------------------------------------------------
+1. WHAT THE SCRIPT DOES
+------------------------------------------------------------------------------
+Reads a list of servers grouped into waves from a CSV file and reboots them
+wave by wave. A wave only starts after every server of the previous wave has
+REALLY rebooted (its boot time changed - answering on the network is not
+enough).
+
+  Stage 1  Pre-check     Every server: reachability, Windows build, boot
+                         time, pending-reboot flags, recent boot/shutdown
+                         events. SQL nodes: AG health and cluster state.
+  Stage 2  Waves         Waves run in order of their name. Inside a wave:
+                           normal wave   -> all servers together
+                           F5_Drain wave -> one at a time, out of the F5 pool
+                           SQL_AG wave   -> one at a time, AG failover and
+                                            cluster pause around the reboot
+  Stage 3  Post-check    Every server checked again, including the BUILD
+                         CHECK: is the OS build the latest one (section 7a)?
+                         CSV report written. Always runs, even if stage 2
+                         was aborted.
+  Stage 4  Summary       Totals and RESULT: SUCCESS or ATTENTION REQUIRED.
+  Final                  Alias map, leak check, debug bundle zip.
+                         Always runs, also after an error or Ctrl+C.
+
+By default only servers that have a pending reboot are rebooted. -RebootAll
+reboots every server in the CSV.
+
+
+------------------------------------------------------------------------------
+2. FILES
+------------------------------------------------------------------------------
+  Staged-Reboot.ps1          The script. Keep it pure ASCII when editing
+                             (Windows PowerShell 5.1 reads files without a
+                             BOM as ANSI).
+  msite_waves.example.csv    Example CSV. Copy to C:\Scripts\msite_waves.csv
+                             and replace the names.
+  expected_builds.example.csv
+                             Example expected-builds file (section 7a).
+                             The .99999 values are PLACEHOLDERS: replace
+                             them every month. Left unchanged, every server
+                             is reported BEHIND.
+  readme.txt                 This file.
+
+Full built-in help:
+  Get-Help C:\Scripts\Staged-Reboot.ps1 -Full
+
+
+------------------------------------------------------------------------------
+3. REQUIREMENTS
+------------------------------------------------------------------------------
+The host that runs the script ("admin host")
+  * Windows PowerShell 5.1.
+  * Run as an account that is local administrator on all target servers
+    (normally a domain admin / server admin group). Run PowerShell elevated.
+  * The admin host must NOT be in the CSV (a live run refuses to start).
+  * For SQL_AG waves only: the FailoverClusters PowerShell module
+      Server:  Install-WindowsFeature RSAT-Clustering-PowerShell
+      Win 10/11: Settings > Optional features > RSAT: Failover Clustering Tools
+    A live run with SQL_AG waves refuses to start without it.
+
+Network from the admin host to every target
+  * TCP 445 (SMB): admin shares C$ and IPC$, Kerberos single sign-on.
+  * Remote Registry service running on the targets (pending-reboot
+    detection and OS build). If it is stopped, the pending flag is
+    "Unknown" and the server is skipped unless -RebootAll is used, and the
+    build is taken from the ntoskrnl.exe file version instead.
+  * SQL_AG waves also: TCP 1433 or the instance port (UDP 1434 for named
+    instances) and RPC (TCP 135 + dynamic ports) to every SQL node.
+
+SQL permissions (SQL_AG waves) - on EVERY replica, no sysadmin needed
+    GRANT VIEW SERVER STATE          TO [DOMAIN\account];
+    GRANT VIEW ANY DEFINITION        TO [DOMAIN\account];
+    GRANT ALTER ANY AVAILABILITY GROUP TO [DOMAIN\account];
+      (or per AG: GRANT ALTER ON AVAILABILITY GROUP::[AGName] TO ...)
+  Cluster: full control on the cluster (local Administrators on the nodes
+  have it by default).
+
+F5 waves
+  * A health file on each web server, by default
+    C:\inetpub\wwwroot\health.txt (change with -F5HealthRelPath). The F5
+    monitor must mark the node down when the file is missing.
+
+
+------------------------------------------------------------------------------
+4. THE CSV FILE
+------------------------------------------------------------------------------
+Example (msite_waves.example.csv):
+
+  servername,wave,sqlinstance
+  app-01,Wave1_App,
+  app-02,Wave1_App,
+  app-03,Wave1_App,
+  web-01,Wave2_F5_Drain,
+  web-02,Wave2_F5_Drain,
+  sql-01,Wave3_SQL_AG,
+  sql-02,Wave3_SQL_AG,sql-02\PROD
+  file-01,Wave4_Infra,
+  10.20.30.40,Wave4_Infra,
+
+Columns
+  servername   REQUIRED. Short name (app-01): the domain suffix is added
+               (app-01.msite.ad.mehes.gov.il). A full name (FQDN) or an IP
+               address is used as written. SQL_AG servers must be names,
+               not IPs.
+  wave         REQUIRED. The group the server belongs to. The name also
+               decides the wave type (see below).
+  sqlinstance  OPTIONAL column. Only for servers in a SQL_AG wave whose SQL
+               instance is a named instance, e.g. sql-02\PROD. Leave empty
+               for the default instance.
+
+Wave type, by the wave name (upper/lower case does not matter)
+  contains F5_Drain   one server at a time, removed from the F5 pool first
+  contains SQL_AG     one server at a time, SQL AG + cluster maintenance
+  anything else       all servers of the wave reboot together
+
+Rules
+  * Waves run in order of their NAME, not their order in the file. Start
+    every wave name with a number: Wave1_..., Wave2_... (Wave2 runs before
+    Wave10). A name without a number, e.g. "SQL_AG", sorts alphabetically
+    and would run before "Wave1".
+  * In F5_Drain and SQL_AG waves the servers are handled in the order of
+    the rows. Put the node you want rebooted first at the top.
+  * Put all nodes of one SQL cluster in the same SQL_AG wave, so they are
+    never down at the same time.
+  * A server listed twice is used once (first row wins). A row without a
+    wave is skipped with a warning. Empty servername rows are ignored.
+  * Saving from Excel: "CSV (Comma delimited)". Semicolons do not work.
+
+Always check a new CSV with a dry run first (section 6): the plan printed at
+the top shows every wave in run order with its servers.
+
+
+------------------------------------------------------------------------------
+5. PARAMETERS
+------------------------------------------------------------------------------
+  -CsvPath <path>                REQUIRED. The CSV file.
+  -Live                          Really drain, fail over and reboot.
+                                 Without it: dry run, nothing is changed.
+  -RebootAll                     Reboot every server in the CSV. Without
+                                 it: only servers with a pending reboot.
+  -Force                         Do not ask to type REBOOT (scheduled
+                                 tasks). Only has an effect with -Live.
+  -ExpectedBuildsPath <path>     Optional. CSV with the build every Windows
+                                 version must have after this month's
+                                 update (section 7a). Without it, servers
+                                 are compared with each other.
+  -LogLevel Info|Debug|Trace     Detail in the debug bundle. Default Trace.
+                                   Info  - same lines as the console
+                                   Debug - + timings, server/SQL/cluster
+                                           diagnostics, event log extracts,
+                                           full error details
+                                   Trace - + every poll, every SQL query
+                                           and result row
+  -DomainSuffix <suffix>         Added to short names.
+                                 Default .msite.ad.mehes.gov.il
+  -OutputDir <folder>            Where run folders and zips go.
+                                 Default C:\Scripts
+  -F5HealthRelPath <path>        Health file path under \\server\.
+                                 Default C$\inetpub\wwwroot\health.txt
+  -RebootTimeoutMinutes <n>      Max wait for a wave (or one serial node)
+                                 to come back rebooted. Default 30 (5-240).
+  -F5DrainSeconds <n>            Wait after removing health.txt before the
+                                 reboot. Default 450 (0-3600).
+  -F5MonitorSettleSeconds <n>    Wait after restoring health.txt before the
+                                 next node. Default 60 (0-600).
+  -SqlSyncTimeoutMinutes <n>     Max wait for all AGs to be HEALTHY after a
+                                 SQL node returns. Default 30 (5-480).
+
+Fixed inside the script
+  60 s wait after the reboot command before the first check, a check every
+  15 s, 5 min allowed clock difference between hosts, reboot command
+  "shutdown /r /f /t 5" with reason code p:2:17 (Planned, OS hot fix).
+
+
+------------------------------------------------------------------------------
+6. HOW TO RUN IT
+------------------------------------------------------------------------------
+Open PowerShell as administrator on the admin host.
+
+1) Dry run - ALWAYS FIRST. Changes nothing. Shows the plan, checks every
+   server, reads SQL/cluster state and logs which AG would fail over where.
+
+     C:\Scripts\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv
+
+   To see the plan as if every server needed a reboot, add -RebootAll.
+
+2) Live run, only servers with a pending reboot. Asks you to type REBOOT:
+
+     C:\Scripts\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live
+
+3) Live run, every server in the CSV:
+
+     C:\Scripts\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live -RebootAll
+
+4) Live run with this month's expected builds (recommended every month):
+
+     C:\Scripts\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live -ExpectedBuildsPath C:\Scripts\expected_builds.csv
+
+5) Unattended (scheduled task). No prompt:
+
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\Staged-Reboot.ps1 -CsvPath C:\Scripts\msite_waves.csv -Live -Force -ExpectedBuildsPath C:\Scripts\expected_builds.csv
+
+   Run the task as the admin account, "Run whether user is logged on or
+   not", "Run with highest privileges". Without -Force an unattended live
+   run stops immediately (exit code 1).
+
+The console shows real server names while it runs. Do not close the window
+during a live run: a node that is drained or paused at that moment stays
+that way (see section 12).
+
+
+------------------------------------------------------------------------------
+7. WHAT HAPPENS IN EACH WAVE TYPE
+------------------------------------------------------------------------------
+Before every server: a fresh status check. If it does not need a reboot
+(and no -RebootAll), it is skipped.
+
+Normal wave (parallel)
+  1. Reboot command to every server of the wave.
+  2. Wait until every one of them has a new boot time.
+  3. Next wave. If one server fails to get the reboot command, the others
+     continue. If any server is not confirmed within RebootTimeoutMinutes,
+     the run stops.
+
+F5_Drain wave (one at a time)
+  1. Rename health.txt -> health.txt.bak (the F5 takes the node out).
+  2. Wait F5DrainSeconds for open connections to finish.
+  3. Reboot, wait for a confirmed new boot time.
+  4. Rename health.txt.bak -> health.txt (node back in the pool).
+  5. Wait F5MonitorSettleSeconds, then the next node.
+  Special cases: health.txt missing -> rebooted without drain (warning).
+  Only health.txt.bak present (left by an earlier run) -> treated as
+  drained and restored after the reboot. Both files present -> error, the
+  node is not touched.
+  If the reboot command fails, health.txt is restored at once. If the
+  restore fails or the node does not come back, the run stops.
+
+SQL_AG wave (one at a time)
+  1. Health gate: every AG on the node must be HEALTHY (asked from the AG's
+     current primary) and every OTHER cluster node must be Up. Otherwise
+     the node is not touched and the run stops.
+  2. For every AG where this node is PRIMARY: pick a secondary that is
+     synchronous-commit, HEALTHY, CONNECTED and has all databases
+     failover-ready; run ALTER AVAILABILITY GROUP [AG] FAILOVER on it;
+     wait until it reports PRIMARY (max 5 min). No data loss.
+  3. Pause the cluster node and drain its roles
+     (Suspend-ClusterNode -Drain -Wait).
+  4. Reboot, wait for a confirmed new boot time.
+  5. Wait for the cluster service to rejoin (node Paused or Up).
+  6. Resume the node WITHOUT failback (roles stay where they are now).
+  7. Wait until every AG on the node is HEALTHY again
+     (SqlSyncTimeoutMinutes), then the next node.
+  ANY problem in a SQL_AG wave stops the whole run, so a second SQL node is
+  never touched while something is degraded. If the failure happens before
+  the reboot, the node is resumed automatically.
+  The primaries are NOT moved back at the end. After the wave the AGs run
+  on the nodes they were failed over to (see section 12 to move them).
+
+
+------------------------------------------------------------------------------
+7a. BUILD CHECK - IS THE LATEST UPDATE INSTALLED?
+------------------------------------------------------------------------------
+In the post-check (stage 3) the script reads every server's OS build the
+way winver shows it: CurrentBuildNumber.UBR from the registry
+(HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion), e.g. 10.0.20348.2762.
+The first part (20348) is the Windows version, the last part (UBR) goes up
+with every monthly cumulative update. If the registry cannot be read, the
+ntoskrnl.exe file version is used instead.
+
+The build is compared with a baseline for that Windows version:
+
+  With -ExpectedBuildsPath (recommended)
+    You write down, once a month, the build each Windows version must have
+    after this month's cumulative update:
+
+      os,build
+      Windows Server 2016,14393.xxxx
+      Windows Server 2019,17763.xxxx
+      Windows Server 2022,20348.xxxx
+      Windows Server 2025,26100.xxxx
+
+    Where to find the number: the title of the month's cumulative update
+    KB article says "(OS Build 20348.xxxx)"; or the build of a server you
+    already updated (winver). The "os" column is only a label - servers
+    are matched by the build number before the dot. "10.0." in front is
+    allowed. A Windows version that appears in the run but not in the file
+    is reported as NO BASELINE.
+
+  Without the file
+    Each server is compared with the newest build of the same Windows
+    version found among the servers of this run. This finds servers that
+    were left behind, but it cannot notice a month where ALL servers missed
+    the update. The log shows the baseline it used per Windows version.
+
+Results (report column BuildCheck)
+  OK                         build is the expected one or newer
+  BEHIND                     build is older than expected
+  BEHIND - reboot pending    older, but the server was not rebooted and
+                             still has a pending reboot (dry run, skipped
+                             by an abort): the new build only appears after
+                             the reboot. Not counted as a problem.
+  NO BASELINE (...)          Windows version not in the expected builds file
+  Unknown (build not readable)
+  Unknown (unreachable)      already counted as Unreachable
+
+BEHIND, NO BASELINE and "build not readable" make the run end with
+ATTENTION REQUIRED (exit code 3) and are listed with "!! Build" in the
+summary. A server that was skipped because it had no pending reboot but is
+BEHIND is exactly the case to look at: the update was never installed on it
+(WSUS approval, failed install, servicing stack).
+
+The report also shows VersionBefore / VersionAfter, so you can see which
+servers really moved to a new build in this run.
+
+
+------------------------------------------------------------------------------
+8. SAFETY FEATURES
+------------------------------------------------------------------------------
+  * Dry run unless -Live is given. A live run asks you to type REBOOT in
+    capitals; anything else aborts. -Force is required when unattended.
+  * The plan (waves and servers, in run order) is shown before anything
+    happens.
+  * A live run refuses to start if the CSV lists the admin host itself, if
+    SQL_AG waves exist but the FailoverClusters module is missing, or if a
+    SQL_AG server is given as an IP address.
+  * A reboot only counts when the new boot time (event 6005 in the System
+    event log, or else the pagefile.sys timestamp) is later than the moment
+    the reboot was issued (minus 5 min clock difference) and later than the
+    previous boot time.
+  * Waits are limited: a server that does not come back stops the run, so
+    the next wave never starts on top of a problem.
+  * Stage 3 (post-check and report) and the final step always run.
+
+
+------------------------------------------------------------------------------
+9. OUTPUT: REPORTS, LOGS, DEBUG BUNDLE
+------------------------------------------------------------------------------
+Every run gets its own folder (RunId = date_time of the start):
+
+  C:\Scripts\StagedReboot_<RunId>\
+    LOCAL_ONLY_real_names\          REAL NAMES - keep it on this host
+      Reboot_Summary_Report.csv     per-server report, real names + alias
+      alias_map.csv                 alias -> real name (SRV-01 = ...)
+    debug_bundle\                   SANITIZED - no names, no IPs
+      run.log                       full log, readable text
+      events.jsonl                  same events, one JSON object per line
+      summary_report.csv            the report, sanitized
+      sanitizer_check.txt           result of the leak check
+  C:\Scripts\StagedReboot_<RunId>_debug_bundle.zip
+                                    debug_bundle zipped (only if clean)
+
+What to bring back for analysis: the _debug_bundle.zip. Nothing else.
+
+What is replaced in the debug bundle
+  servers from the CSV                  SRV-01, SRV-02, ...
+  other hosts, cluster nodes            HOST-01, ...
+  cluster names                         CLU-01
+  cluster roles                         ROLE-01
+  availability groups                   AG-01
+  SQL instances                         SRV-01\INST-01
+  IPv4 / IPv6 addresses                 <ip4> / <ip6>
+  the AD domain                         <domain>
+  Windows SIDs                          <sid>
+  the admin host                        ADMINHOST
+  the running account                   ACCOUNT
+The same real name always gets the same alias within one run. Version
+numbers (e.g. 10.0.20348.2340) and times are kept.
+
+Leak check: at the end every bundle file is searched for every real name
+the script learned, any IP address and the domain. If anything is found,
+the zip is NOT created; the console and sanitizer_check.txt say what was
+found (by alias) and in which file.
+
+What the debug log records
+  * Run environment: script version + SHA256, PowerShell / .NET / OS
+    version, elevated or not, time zone, all parameters.
+  * Per server: DNS result (counts only), TCP 445 time, net use result,
+    build, pending-reboot reasons, where the boot time came from.
+  * Boot / shutdown / Windows Update events from each server's System log:
+    last 48 h before the run, and around each reboot (who started it,
+    unexpected shutdowns, update installs).
+  * Per-server timeline: reboot issued, went down, came back, boot
+    confirmed, and every SQL / cluster / F5 step, with times.
+  * SQL: every query with timing and result rows; replica and database
+    states (sync state, suspended, log send / redo queues) before and after
+    failover and while waiting for resync; why each replica was or was not
+    chosen as failover target.
+  * Cluster: quorum, every node (state, drain status, votes), every role
+    (owner, state) before and after pause and resume.
+  * Errors in full: script line, stack, exception chain, SQL error numbers,
+    plus every error PowerShell recorded (also the handled ones) at the end.
+
+
+------------------------------------------------------------------------------
+10. EXIT CODES
+------------------------------------------------------------------------------
+  0   SUCCESS
+  1   Stopped before anything was changed (not confirmed, CSV problem,
+      missing prerequisite, admin host in the CSV, unattended without
+      -Force)
+  2   Unexpected fatal error - check run.log
+  3   Finished, but ATTENTION REQUIRED (see the summary: a server not
+      rebooted / unreachable / error, an F5 node still drained, a SQL node
+      not healthy, a build BEHIND / NO BASELINE / not readable, or the run
+      was aborted midway)
+
+
+------------------------------------------------------------------------------
+11. THE SUMMARY REPORT COLUMNS
+------------------------------------------------------------------------------
+  Wave, Server, Alias          Alias only in the local (real-name) copy
+  Status                       Rebooted | NOT REBOOTED | Unreachable |
+                               Online (not rebooted)
+  Action                       Reboot issued / Rebooted | Skipped (no reboot
+                               required) | Error | Not reached (run aborted
+                               before this server) | DryRun (simulated)
+  F5State                      InPool | DRAINED | NoHealthFile | Unknown
+  ClusterNodeState             Up / Paused / Down ... (SQL_AG servers)
+  SqlBefore, SqlAfter          AG=role/health per AG on the node
+  SqlAttention                 True if an AG is not HEALTHY or the node is
+                               not Up after the run
+  VersionBefore/After          OS build 10.0.<build>.<UBR> (registry, or
+                               ntoskrnl.exe version as fallback)
+  OsName                       e.g. Windows Server 2022 Standard (21H2)
+  BuildCheck                   OK | BEHIND | NO BASELINE | Unknown (7a)
+  ExpectedBuild                the baseline the server was compared with
+  BuildAttention               True if the build counts as a problem
+  LastBootBefore/After, UptimeBefore/After
+  NeedsRebootBefore, StillNeedsReboot, PendingReasonsAfter
+  RebootIssuedAt, ObservedDownAt, ObservedUpAt, VerifiedAt
+  SecondsIssuedToBoot          reboot command -> new boot time
+  SecondsIssuedToVerified      reboot command -> confirmed by the script
+  SecondsObservedDown          first failed check -> answering again
+  FailoverSeconds, ClusterPauseSeconds, ClusterRejoinSeconds,
+  AgResyncSeconds              SQL_AG step durations
+  Error                        error text, if any
+
+
+------------------------------------------------------------------------------
+12. WHEN SOMETHING GOES WRONG - MANUAL RECOVERY
+------------------------------------------------------------------------------
+First look at the console summary and at Reboot_Summary_Report.csv
+(LOCAL_ONLY_real_names). Every "!!" line names what needs fixing.
+
+F5 node still DRAINED (health.txt.bak present, health.txt missing)
+  Rename-Item \\<server>\C$\inetpub\wwwroot\health.txt.bak -NewName health.txt
+  If BOTH files exist, the script will not touch the node: delete or merge
+  them by hand first.
+
+SQL cluster node still Paused
+  Resume-ClusterNode -Name <node> -Cluster <node> -Failback NoFailback
+  Check:  Get-ClusterNode -Cluster <node>
+
+AG not HEALTHY after the run
+  Open the AG dashboard in SSMS on the primary. Look for suspended
+  databases (ALTER DATABASE [db] SET HADR RESUME on the secondary) and for
+  large log send / redo queues - they may just need more time.
+
+Moving an AG primary back (the script never fails back)
+  On the replica that should become primary, when it is SYNCHRONIZED:
+    ALTER AVAILABILITY GROUP [AGName] FAILOVER;
+
+Run stopped midway (abort, timeout, Ctrl+C)
+  Servers after the stop point are "Not reached" in the report. Fix the
+  cause, then run again with the same CSV: servers already rebooted no
+  longer have a pending reboot and are skipped (unless -RebootAll - then
+  edit the CSV to the remaining servers).
+
+Bundle not zipped (leak check findings)
+  Open debug_bundle\sanitizer_check.txt. It lists the file and the alias
+  of the name that was found. Do not send the folder; send the findings so
+  the sanitizer can be fixed.
+
+Build BEHIND
+  * Rebooted but still behind, StillNeedsReboot True: some updates need a
+    second reboot. Run the script again for that server.
+  * Skipped (no pending reboot) and behind: the update was not installed.
+    Check WSUS approval / Windows Update history on the server, install,
+    then run again.
+  * Check the number in the expected builds file is right for that
+    Windows version.
+
+Server always "Skipped (no reboot required)" with NeedsReboot Unknown
+  Remote Registry is not running on it. Start the service, or use
+  -RebootAll.
+
+
+------------------------------------------------------------------------------
+13. KNOWN LIMITATIONS
+------------------------------------------------------------------------------
+  * A host name the script never learned (not in the CSV, not a cluster
+    node, not a SQL replica, not an FQDN in the domain), e.g. a short name
+    inside a Windows error message, can stay in the debug bundle and the
+    leak check cannot catch it.
+  * Database names are not replaced (they appear in TRACE level SQL
+    output). Use -LogLevel Debug if that matters.
+  * The script path in the run environment shows the folder the script is
+    run from.
+  * Reading the System event log of a target needs admin rights there; if
+    it fails it is only logged (DEBUG) and the pagefile timestamp is used
+    for the boot time.
+  * The admin host is detected by name (and localhost / 127.0.0.1 / ::1):
+    a CSV line with the admin host's real IP address is not caught.
+  * The build check does not ask WSUS or Microsoft which update is the
+    latest. It compares with the expected builds file you maintain, or
+    without it, with the other servers of the run.
+  * Tested with dry runs under Windows PowerShell 5.1 (fake servers, local
+    SQL Express, F5 health file). A live reboot, AG failover and cluster
+    pause/resume have not been tested in a lab - do the first live run on
+    non-critical servers or in a maintenance window with someone watching.
+
+
+------------------------------------------------------------------------------
+14. CHANGE HISTORY
+------------------------------------------------------------------------------
+  2.2.1  Cleanup: while waiting for a reboot only the boot time is checked
+         (no registry reads against a server that is still starting); one
+         remote registry connection per status check; ntoskrnl.exe read
+         only as fallback; one rule for IP addresses and short/full names;
+         localhost / 127.0.0.1 / ::1 also count as the admin host.
+  2.2.0  Build check after the reboot: OS build read from the registry
+         (CurrentBuild.UBR) and compared with -ExpectedBuildsPath or with
+         the newest build of the same Windows version in the run. Report
+         columns OsName, BuildCheck, ExpectedBuild, BuildAttention.
+         BEHIND = ATTENTION REQUIRED.
+  2.1.1  Live run refuses to start if the admin host is in the CSV.
+         SQL_AG servers given as IP addresses are rejected at CSV load.
+         IPv6 addresses no longer get the domain suffix.
+         Dry run now also shows the F5 restore step.
+  2.1.0  Sanitized debug logging: run folder, debug bundle, alias map, leak
+         check, -LogLevel, timelines, event log extracts, SQL / cluster
+         diagnostics, full error details, exit codes 0/1/2/3.
+  before SQL Server Always On maintenance waves (SQL_AG).
+         Parameters instead of editing the script: dry run by default,
+         -Live + typed REBOOT, -Force, -RebootAll. English comments,
+         PowerShell 5.1.
