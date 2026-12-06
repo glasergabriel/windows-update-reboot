@@ -1,6 +1,6 @@
 ==============================================================================
  TODO - open tasks after the dry runs of 2026-12-03
- (Staged-Reboot 2.8.0, Update-ExpectedBuilds 1.6.0)
+ (Staged-Reboot 2.9.0, Update-ExpectedBuilds 1.6.0)
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
 names are in the local report of that run:
@@ -103,6 +103,32 @@ from the endpoint mapper)" - RPC to its cluster service is blocked.
         GRANT VIEW SERVER STATE   TO [DOMAIN\account];
         GRANT VIEW ANY DEFINITION TO [DOMAIN\account];
         GRANT ALTER ANY AVAILABILITY GROUP TO [DOMAIN\account];
+
+  LIVE run 2026-12-06_215204 (2.8.1, -SqlCredential). Aliases of THAT run:
+  SRV-03 = SQL_AG node, SRV-10 = the other node of the same cluster,
+  SRV-07 = SQL_AG node whose cluster RPC is blocked.
+    - TCP to SQL on SRV-03 again did not answer (10.5 s), then the
+      named-pipes fallback (SMB) rejected the -SqlCredential account with
+      "user name or password is incorrect" (Win32 1326). The admin host's
+      own check of the password gave the same 1326. So: either the
+      password/name is wrong, or the account's domain cannot be used from
+      here (trust direction). The run correctly stopped at SRV-03.
+  [ ] Test the account once, by hand (one try = one bad-password count):
+        net use \\SERVER.FQDN\IPC$ /user:DOMAIN\sqluser *
+        net use \\SERVER.FQDN\IPC$ /delete
+      "The command completed successfully" = name and password are right.
+      Error 1326 = wrong name/password, or the domain is not trusted here.
+  [ ] Test-NetConnection SERVER.FQDN -Port 1433   (still the main problem)
+  [ ] CSV: SRV-10 (that run) is in wave "Wave2B_SQL" but is a node of
+      SRV-03's cluster. The wave name must contain SQL_AG, otherwise it is
+      rebooted as a normal server (no AG failover, no pause). Move it to
+      Wave3A_SQL_AG (same wave as SRV-03). 2.9.0 stops a LIVE run for this.
+  [ ] SRV-10 was shut down remotely at 21:33 from the run account (before
+      this run, reason "Hot fix") and only went down at 21:54 - the cluster
+      drain held it 21 minutes. Check what sent it (an earlier run? by hand?)
+      and that its AG replicas are healthy now.
+  [ ] Wave2A_SQL (SRV-09): if that server is in a SQL cluster too, rename
+      its wave to contain SQL_AG.
 
 
 ------------------------------------------------------------------------------

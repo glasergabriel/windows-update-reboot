@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.8.1
+ Staged-Reboot.ps1  -  version 2.9.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -199,7 +199,10 @@ Rules
   * In F5_Drain and SQL_AG waves the servers are handled in the order of
     the rows. Put the node you want rebooted first at the top.
   * Put all nodes of one SQL cluster in the same SQL_AG wave, so they are
-    never down at the same time.
+    never down at the same time. The wave NAME must contain SQL_AG: a node
+    in a wave named e.g. "Wave2B_SQL" is a normal server for the script.
+    2.9.0 checks this: a cluster node of a SQL_AG server that is in a
+    non-SQL_AG wave stops a LIVE run before any reboot (WARN in a dry run).
   * A server listed twice is used once (first row wins). A row without a
     wave is skipped with a warning. Empty servername rows are ignored.
   * Saving from Excel: "CSV (Comma delimited)". Semicolons do not work.
@@ -456,6 +459,10 @@ servers really moved to a new build in this run.
 ------------------------------------------------------------------------------
 8. SAFETY FEATURES
 ------------------------------------------------------------------------------
+  * SQL cluster check after the pre-check, before any reboot: every node of
+    a SQL_AG server's cluster that is in the CSV must be in a SQL_AG wave,
+    and no node may be paused or draining (= something else is working on
+    the cluster). Otherwise a LIVE run stops - nothing changed.
   * Dry run unless -Live is given. A live run asks you to type REBOOT in
     capitals; anything else aborts. -Force is required when unattended.
   * The plan (waves and servers, in run order) is shown before anything
@@ -668,6 +675,13 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.9.0  Sanitizer: the 15-character NetBIOS form of long host names (used
+         in event log messages and cluster node names) is replaced too -
+         2.8.1 leaked it. SQL cluster check before any reboot (nodes in
+         non-SQL_AG waves, paused or draining nodes stop a LIVE run). SQL
+         errors say when TCP did not answer and only the named-pipes
+         fallback failed. The SQL account name format is logged (not the
+         name); a name without domain gets a WARN.
   2.8.1  The local HTML report opens in the default browser when an
          interactive run ends (not with -Force, -NonInteractive or in a
          scheduled task without a desktop).

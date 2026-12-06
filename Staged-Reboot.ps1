@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.8.1   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.9.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -222,7 +222,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.8.1'
+$ScriptVersion = '2.9.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -242,6 +242,7 @@ $SqlWaveTag                = '*SQL_AG*'
 $ClusterModuleOk           = $false    # set after the CSV is loaded, only if SQL_AG waves exist
 $SqlIdentity               = $null     # network-only logon of -SqlCredential (Initialize-SqlCredential)
 $SqlCredBlocked            = $null     # set after the SQL account was rejected once (no more tries)
+$ClusterLayoutProblems     = @()       # Test-SqlClusterLayout results (end of Stage 1)
 $RunCompleted              = $false
 $ExitCode                  = 0
 
@@ -337,12 +338,18 @@ function Register-HostAlias {
     if (-not $Name) { return $null }
     $Name = $Name.Trim().TrimEnd('.')
     if (Test-IsIpAddress $Name) { return $null }   # IP addresses are pattern-scrubbed
-    $Forms = @($Name, (Get-ShortName $Name), (ConvertTo-Fqdn $Name)) | Select-Object -Unique
+    $Short = Get-ShortName $Name
+    $Forms = @($Name, $Short, (ConvertTo-Fqdn $Name)) | Select-Object -Unique
     if (-not $Alias) {
         foreach ($F in $Forms) { if ($AliasByName.ContainsKey($F)) { $Alias = $AliasByName[$F]; break } }
     }
     if (-not $Alias) { $Alias = New-AliasName $Kind }
     foreach ($F in $Forms) { $null = Register-Alias -Name $F -Kind $Kind -Alias $Alias }
+    # NetBIOS form: Windows cuts a computer name to 15 characters, and event log
+    # messages and cluster node names use that form. Not used for the lookup
+    # above (two hosts can share the first 15 characters); a form that is
+    # already taken keeps its first alias.
+    if ($Short.Length -gt 15) { $null = Register-Alias -Name $Short.Substring(0, 15) -Kind $Kind -Alias $Alias }
     return $Alias
 }
 
@@ -1418,6 +1425,17 @@ function Initialize-SqlCredential {
     $Bare = ($User -replace '^[^\\]+\\', '') -replace '@.*$', ''
     if ($Bare.Length -ge 3) { $null = Register-Alias -Name $Bare -Kind 'ACCOUNT' -Alias 'SQLACCOUNT' }
 
+    # The shape of the name (never the name itself), so a missing or wrong
+    # domain part can be seen in the debug bundle
+    $Format = if ($User -match '^[^\\]+\\.+$') { 'DOMAIN\user' } elseif ($User -match '^[^@]+@.+$') { 'user@domain (UPN)' } else { 'user only, NO domain' }
+    $DomPart = if ($User -match '^([^\\]+)\\') { $Matches[1] } elseif ($User -match '@(.+)$') { $Matches[1] } else { '' }
+    $SameAsHost = $DomPart -and ($DomPart -in @($env:USERDOMAIN, $env:USERDNSDOMAIN))
+    $SameAsTargets = $DomPart -and $DomainCore -and ($DomainCore -like "$DomPart*" -or $DomPart -like "*$DomainCore")
+    Write-Log "SQL account format: $Format | same domain as this host's user: $(if ($SameAsHost) { 'yes' } else { 'no' }) | matches the -DomainSuffix domain: $(if ($SameAsTargets) { 'yes' } elseif ($Format -eq 'DOMAIN\user') { 'cannot tell (NetBIOS name)' } else { 'no' })" 'DEBUG' -Code 'prereq.sqlcred.format'
+    if ($Format -eq 'user only, NO domain') {
+        Write-Log "SQL account has no domain part - give it as DOMAIN\user (or user@domain), otherwise Windows does not know which domain to log on to." 'WARN' -Code 'prereq.sqlcred.nodomain'
+    }
+
     # 1. Password check with a network logon (type 3). Works when this host's
     #    domain can reach the account's domain; other failures only warn.
     try {
@@ -1449,6 +1467,22 @@ function Initialize-SqlCredential {
         Stop-Run "SQL account ${User}: network logon failed: $(Get-InnermostMessage $_.Exception). Nothing was changed."
     }
     Write-Log "SQL connections use the account $User (Windows authentication, like runas /netonly). Cluster, server checks and reboots use $env:USERDOMAIN\$env:USERNAME." 'INFO' -Code 'prereq.sqlcred'
+}
+
+# Text for a failed SQL call. SqlClient tries TCP first and then named pipes
+# (over SMB, TCP 445); when TCP does not answer, its exception names only the
+# named-pipes error (e.g. "The user name or password is incorrect" from the
+# SMB logon), which hides the real first problem.
+function Get-SqlOpenErrorText {
+    param($Exception, [long]$Ms)
+    $Inner = Get-InnermostMessage $Exception
+    $All = ''
+    $E = $Exception
+    while ($E) { $All += " $($E.Message)"; $E = $E.InnerException }
+    if ($All -match 'Named Pipes Provider' -and $Ms -ge 8000) {
+        return "TCP to SQL did not answer within 10 s (port blocked, or SQL does not listen there); the named-pipes fallback over SMB then failed: $Inner"
+    }
+    return $Inner
 }
 
 # Runs a query and outputs one DataRow per result row (callers wrap in @()).
@@ -1488,7 +1522,8 @@ function Invoke-SqlQuery {
                 $Why = Get-InnermostMessage $_.Exception
                 if ($Why -match 'untrusted domain|user name or password is incorrect|logon failure|account is (currently )?locked|password has expired|account is disabled') {
                     $script:SqlCredBlocked = $Why
-                    Write-Log "[SQL][$Instance] SQL account rejected: $Why - it is not tried again in this run (avoids an AD lockout). Check the user name and password." 'ERROR' -Code 'sql.cred.rejected'
+                    $Path = if ((Get-SqlOpenErrorText $_.Exception $Sw.ElapsedMilliseconds) -ne $Why) { ' (at the SMB logon of the named-pipes fallback, after TCP did not answer)' } else { '' }
+                    Write-Log "[SQL][$Instance] SQL account rejected$Path`: $Why - it is not tried again in this run (avoids an AD lockout). Check the user name (DOMAIN\user) and password." 'ERROR' -Code 'sql.cred.rejected'
                 }
                 throw
             }
@@ -1534,7 +1569,9 @@ function Invoke-SqlQuery {
         $D.query = $Name
         $D.ms    = $Sw.ElapsedMilliseconds
         $D.params = $Parameters
-        Write-Log "[SQL][$Instance] $Name FAILED after $($Sw.ElapsedMilliseconds) ms: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'sql.error' -Data $D
+        $Text = Get-SqlOpenErrorText $_.Exception $Sw.ElapsedMilliseconds
+        Write-Log "[SQL][$Instance] $Name FAILED after $($Sw.ElapsedMilliseconds) ms: $Text" 'DEBUG' -Code 'sql.error' -Data $D
+        if ($Text -ne (Get-InnermostMessage $_.Exception)) { throw $Text }   # full chain is in the DEBUG line above
         throw
     } finally {
         $Conn.Dispose()
@@ -1672,6 +1709,51 @@ function Write-ClusterDiagnostics {
     } catch {
         Write-Log "[Cluster][$Server] ${Label}: diagnostics failed: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'cluster.diag.error' -Data (Get-ErrorDetail $_)
     }
+}
+
+# Checks the clusters of all SQL_AG servers before anything is rebooted.
+# Returns one text per problem (empty = fine). Never throws.
+#  * A node of such a cluster that is in the CSV but in a NON-SQL_AG wave would
+#    get a plain reboot: no AG failover, no pause/drain, and its shutdown can
+#    hang for a long time on the cluster drain.
+#  * A node that is paused or being drained means something else (another
+#    tool, a person, an earlier run) is working on the cluster right now.
+# Cluster node names are NetBIOS names (max 15 characters), so CSV names are
+# compared by their short name and by its first 15 characters.
+function Test-SqlClusterLayout {
+    $Problems = New-Object System.Collections.Generic.List[string]
+    if (-not $ClusterModuleOk) { return }   # callers wrap the result in @()
+    $ByNode = @{}
+    foreach ($S in $State.Keys) {
+        $Short = (Get-ShortName $S).ToUpperInvariant()
+        $ByNode[$Short] = $S
+        if ($Short.Length -gt 15) { $ByNode[$Short.Substring(0, 15)] = $S }
+    }
+    $Seen = @{}
+    foreach ($Server in @($State.Keys | Where-Object { $State[$_].Wave -like $SqlWaveTag })) {
+        try { $Nodes = @(Get-ClusterNode -Cluster $Server -ErrorAction Stop) }
+        catch {
+            Write-Log "[Cluster][$Server] cluster layout check: node list not readable ($(Get-InnermostMessage $_.Exception)) - not checked." 'WARN' -Code 'cluster.layout.error'
+            continue
+        }
+        foreach ($N in $Nodes) {
+            $NodeName = [string]$N.Name
+            $null = Register-HostAlias -Name $NodeName
+            $Key = $NodeName.ToUpperInvariant()
+            if ($Seen.ContainsKey($Key)) { continue }
+            $Seen[$Key] = $true
+            $InCsv = $ByNode[$Key]
+            if ($InCsv -and $State[$InCsv].Wave -notlike $SqlWaveTag) {
+                $Problems.Add("$InCsv is a node of the cluster of $Server but is in wave '$($State[$InCsv].Wave)', not a SQL_AG wave: it would be rebooted without AG failover and cluster pause. Put it in the SQL_AG wave of $Server.")
+            }
+            $NodeState = [string]$N.State
+            $Drain = [string]$N.DrainStatus
+            if ($NodeState -eq 'Paused' -or $Drain -eq 'InProgress') {
+                $Problems.Add("Cluster node $NodeName (cluster of $Server) is $NodeState, drain $Drain - something else is working on this cluster now (another tool, a person, or a shutdown that is waiting for the drain).")
+            }
+        }
+    }
+    return $Problems.ToArray()   # one string per problem; callers wrap in @()
 }
 
 # Instance info + every AG on the node + cluster. Never throws.
@@ -2560,6 +2642,13 @@ try {
         }
     }
     $Ctx.Server = ''
+
+    # SQL clusters: every node in a SQL_AG wave, and no node paused/draining
+    $ClusterLayoutProblems = @(Test-SqlClusterLayout)
+    foreach ($P in $ClusterLayoutProblems) { Write-Log "[Pre-Check] SQL cluster: $P" 'WARN' -Code 'precheck.cluster.layout' }
+    if ($ClusterLayoutProblems.Count -gt 0 -and $Live) {
+        Stop-Run "SQL cluster check: $($ClusterLayoutProblems.Count) problem(s), see the WARN lines above. Aborted before any reboot - nothing was changed."
+    }
     Write-Log "Stage 1 took $([math]::Round($StageSw.Elapsed.TotalSeconds)) s" 'DEBUG' -Code 'stage.end'
 
     # ==============================================================================
@@ -2773,7 +2862,7 @@ try {
     $BuildOk       = @($Summary | Where-Object { $_.BuildCheck -eq 'OK' }).Count
     $BuildProblems = @($Summary | Where-Object { $_.BuildAttention -eq $true })
 
-    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count
+    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count
 
     # Per-server timelines (debug log only)
     foreach ($St in $State.Values) {
@@ -2816,6 +2905,7 @@ try {
     foreach ($S in @($Summary | Where-Object { $_.Status -in @('Unreachable', 'NOT REBOOTED') -or $_.Action -eq 'Error' })) {
         $Attention.Add("$($S.Server): $($S.Status), action $($S.Action)$(if ($S.Error) { " - $($S.Error)" })")
     }
+    foreach ($P in @($ClusterLayoutProblems)) { if ($P) { $Attention.Add("SQL cluster: $P") } }
     if ($AbortReason) { $Attention.Add("Run aborted: $AbortReason") }
     foreach ($A in $Attention) { Write-Log "  !! $A" 'ERROR' }
 
