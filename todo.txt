@@ -1,6 +1,6 @@
 ==============================================================================
  TODO - open tasks after the dry runs of 2026-12-03
- (Staged-Reboot 2.10.0, Update-ExpectedBuilds 1.6.0)
+ (Staged-Reboot 2.11.0, Update-ExpectedBuilds 1.6.0)
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
 names are in the local report of that run:
@@ -122,7 +122,8 @@ from the endpoint mapper)" - RPC to its cluster service is blocked.
   [ ] CSV: SRV-10 (that run) is in wave "Wave2B_SQL" but is a node of
       SRV-03's cluster. The wave name must contain SQL_AG, otherwise it is
       rebooted as a normal server (no AG failover, no pause). Move it to
-      Wave3A_SQL_AG (same wave as SRV-03). 2.9.0 stops a LIVE run for this.
+      Wave3A_SQL_AG (same wave as SRV-03). Since 2.11.0 it is skipped (not
+      rebooted) until then; 2.9.0-2.10.0 stopped the whole LIVE run.
   [ ] SRV-10 was shut down remotely at 21:33 from the run account (before
       this run, reason "Hot fix") and only went down at 21:54 - the cluster
       drain held it 21 minutes. Check what sent it (an earlier run? by hand?)

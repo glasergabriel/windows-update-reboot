@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.10.0
+ Staged-Reboot.ps1  -  version 2.11.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -146,8 +146,10 @@ SQL with another domain account (-SqlCredential / -SqlCredentialFile)
     SecureString and is never written to the console, logs, reports or
     the debug bundle (the account name shows as SQLACCOUNT there).
   * The password is checked at the start when this host's domain can do
-    it: a wrong password (account in this host's domain), a locked,
-    disabled or expired account stops the run before anything is done.
+    it: with a wrong password (account in this host's domain), a locked,
+    disabled or expired account, or a credential file that cannot be
+    read, all SQL_AG servers are skipped (not rebooted) and no SQL query
+    is sent; the other waves run.
   * After one rejected SQL logon the account is not tried again in that
     run, so a wrong password cannot lock the account out in AD.
   Note: this changes WHO logs on to SQL. It does not help when the SQL
@@ -201,8 +203,8 @@ Rules
   * Put all nodes of one SQL cluster in the same SQL_AG wave, so they are
     never down at the same time. The wave NAME must contain SQL_AG: a node
     in a wave named e.g. "Wave2B_SQL" is a normal server for the script.
-    2.9.0 checks this: a cluster node of a SQL_AG server that is in a
-    non-SQL_AG wave stops a LIVE run before any reboot (WARN in a dry run).
+    The script checks this: a cluster node of a SQL_AG server that is in
+    a non-SQL_AG wave is SKIPPED (not rebooted), with a WARN.
   * A server listed twice is used once (first row wins). A row without a
     wave is skipped with a warning. Empty servername rows are ignored.
   * Saving from Excel: "CSV (Comma delimited)". Semicolons do not work.
@@ -336,7 +338,7 @@ F5_Drain wave (one at a time)
 SQL_AG wave (one at a time)
   1. Health gate: every AG on the node must be HEALTHY (asked from the AG's
      current primary) and every OTHER cluster node must be Up. Otherwise
-     the node is not touched and the run stops.
+     the node is not touched and is skipped (see below).
   2. For every AG where this node is PRIMARY: pick a secondary that is
      synchronous-commit, HEALTHY, CONNECTED and has all databases
      failover-ready; run ALTER AVAILABILITY GROUP [AG] FAILOVER on it;
@@ -360,9 +362,12 @@ SQL_AG wave (one at a time)
     degraded. The non-SQL_AG waves still run. A node paused before the
     reboot is resumed automatically.
   Skipped SQL nodes are listed under ATTENTION REQUIRED (exit code 3).
+  Also skipped, not stopped: a cluster node in a non-SQL_AG wave, all CSV
+  nodes of a cluster with a paused/draining node (SQL cluster check), and
+  all SQL_AG servers when the SQL account cannot be used or (LIVE) the
+  FailoverClusters module is missing.
   Still a full stop: a node that does not come back from its reboot
-  (timeout), and the SQL cluster check before any reboot (a cluster node
-  in a non-SQL_AG wave, or a node paused/draining).
+  (timeout).
   The primaries are NOT moved back at the end. After the wave the AGs run
   on the nodes they were failed over to (see section 12 to move them).
 
@@ -482,7 +487,8 @@ servers really moved to a new build in this run.
   * SQL cluster check after the pre-check, before any reboot: every node of
     a SQL_AG server's cluster that is in the CSV must be in a SQL_AG wave,
     and no node may be paused or draining (= something else is working on
-    the cluster). Otherwise a LIVE run stops - nothing changed.
+    the cluster). Otherwise the affected servers are skipped (not
+    rebooted, "Skipped (SQL cluster check)"); the rest of the run goes on.
   * Dry run unless -Live is given. A live run asks you to type REBOOT in
     capitals; anything else aborts. -Force is required when unattended.
   * The plan (waves and servers, in run order) is shown before anything
@@ -589,7 +595,7 @@ What the debug log records
   Action                       Reboot issued / Rebooted | Skipped (no reboot
                                required) | Skipped (reboot state unknown) |
                                Skipped (SQL error) | Skipped (SQL_AG
-                               stopped) |
+                               stopped) | Skipped (SQL cluster check) |
                                Error | Not reached (run aborted before this
                                server) | DryRun (simulated)
   F5State                      InPool | DRAINED | NoHealthFile | Unknown
@@ -697,6 +703,13 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.11.0 No SQL problem stops the run any more. The SQL cluster check
+         skips the affected servers ("Skipped (SQL cluster check)")
+         instead of stopping a LIVE run. An unusable SQL account
+         (credential file not readable, account locked/disabled/expired,
+         wrong password in this host's domain) or a missing
+         FailoverClusters module (LIVE) skips all SQL_AG servers; the
+         other waves run.
   2.10.0 A SQL error no longer stops the run: the SQL_AG node is skipped
          ("Skipped (SQL error)", not rebooted) and the other waves go on.
          After an error that came AFTER a change on a SQL node (failover,
