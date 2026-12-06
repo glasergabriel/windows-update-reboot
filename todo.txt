@@ -1,6 +1,6 @@
 ==============================================================================
  TODO - open tasks after the dry runs of 2026-12-03
- (Staged-Reboot 2.12.0, Update-ExpectedBuilds 1.6.0)
+ (Staged-Reboot 2.13.0, Update-ExpectedBuilds 1.6.0)
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
 names are in the local report of that run:
@@ -223,6 +223,40 @@ Goal: find out WHO deletes files over NFS (client IP + uid, file, time).
         ls /sys/kernel/tracing/kprobe_events
         grep -w nfsd_unlink /proc/kallsyms
         ls /sys/kernel/btf/nfsd
+
+
+------------------------------------------------------------------------------
+9. Set up the 2.13.0 features on each admin host                [BEFORE LIVE]
+------------------------------------------------------------------------------
+  [ ] -Debug mail: in Staged-Reboot.settings.psd1 on the admin host add
+        MailSmtpServer = '<internal relay>'
+        MailFrom       = 'staged-reboot@<your domain>'
+        MailTo         = '<your address>'
+      Test with a dry run: .\Staged-Reboot.ps1 -CsvPath <csv> -Debug
+  [ ] gMSA (readme 6a):
+      [ ] KDS root key in the domain (Get-KdsRootKey; if empty, a domain
+          admin runs Add-KdsRootKey -EffectiveImmediately, wait ~10 h)
+      [ ] Install-WindowsFeature RSAT-AD-PowerShell on the admin host
+      [ ] Install-StagedRebootTask.ps1 ... -WhatIf, then without -WhatIf
+      [ ] gMSA in the AD group that is local admin on the servers
+      [ ] SQL logins + GRANTs for the gMSA on every replica
+      [ ] First run of the task as a DRY RUN (-ScriptArguments '-Debug')
+  [ ] Copy 2.13.0 to BOTH admin hosts (PRE still ran 2.10.0).
+
+
+------------------------------------------------------------------------------
+10. Servers without (working) SCCM: copy and install the update  [DESIGN]
+------------------------------------------------------------------------------
+Idea (2026-12-07): for a server with no SCCM client, or where SCCM fails,
+the script copies the cumulative update (.msu/.cab from the Microsoft
+Update Catalog, kept on a share per Windows version) to the server and
+installs it as SYSTEM (one-time scheduled task or DISM over WinRM - wusa
+does not work in a remote session), then reboots it in its normal wave.
+The 2.13.0 SCCM check already shows which servers have no SCCM client
+(SccmBefore = "no SCCM client"). Open questions before building it:
+  [ ] Where do the update files live (share path), who downloads them?
+  [ ] Which servers may use it: only "no SCCM client", or also SCCM errors?
+  [ ] Install in the wave right before the reboot, or in a separate run?
 
 
 ------------------------------------------------------------------------------

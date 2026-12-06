@@ -1,0 +1,128 @@
+# Unit tests: single functions of Staged-Reboot.ps1, taken out of the script
+# with the PowerShell parser and run against fake data. No servers needed.
+. "$PSScriptRoot\TestKit.ps1"
+
+# Logging stub used by every block below
+function Write-Log { param($Message, $Level = 'INFO', $Code, $Data) $script:LogLines.Add("[$Level] $Message") }
+$script:LogLines = New-Object System.Collections.Generic.List[string]
+
+. ([scriptblock]::Create((Get-FunctionText 'New-AliasName', 'Register-Alias', 'Test-IsIpAddress', 'ConvertTo-Fqdn', 'Get-ShortName', 'Register-HostAlias', 'Update-AliasRegex', 'Protect-Text', 'Get-InnermostMessage', 'Get-SqlOpenErrorText', 'Test-SqlClusterLayout', 'New-Stopwatch', 'Format-Time', 'Test-TcpPort', 'Invoke-SqlQuery', 'Get-ErrorDetail', 'Get-LockPath', 'Read-RunLock', 'Lock-Server', 'Unlock-AllServers', 'ConvertTo-SccmState', 'Send-DebugMail')))
+. ([scriptblock]::Create((Get-AssignmentText 'SccmEvalStates')))
+. ([scriptblock]::Create((Get-AssignmentText 'SccmBusyStates')))
+
+# Same state the script sets up for the alias registry and the sanitizer
+$AliasByName = @{}; $AliasRows = New-Object System.Collections.Generic.List[object]; $AliasCounter = @{}; $InstAliases = @{}
+$AliasRegex = $null; $AliasDirty = $false
+$AliasEvaluator = [System.Text.RegularExpressions.MatchEvaluator] { param($M) $AliasByName[$M.Value] }
+$DomainSuffix = '.corp.example'; $DomainCore = 'corp.example'
+$Ipv4Regex = New-Object regex '(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)'; $Ipv6Regex = New-Object regex 'zzzz-never'; $SidRegex = New-Object regex 'S-1-5-21(?:-\d+){3,4}'
+$UncRegex = New-Object regex '\\\\([A-Za-z0-9][A-Za-z0-9.-]*)'
+$FqdnRegex = New-Object regex ('(?i)(?<![A-Za-z0-9_.-])[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*\.' + [regex]::Escape($DomainCore) + '(?![A-Za-z0-9-])')
+$DomainRegex = New-Object regex ('(?i)' + [regex]::Escape($DomainCore))
+
+Write-Host '=== Sanitizer'
+$null = Register-HostAlias -Name 'gen-dev-azuredevops01.corp.example'
+$null = Register-HostAlias -Name 'gen-mdev-replica01.corp.example'
+$null = Register-HostAlias -Name 'gen-mdev-replica02.corp.example'
+$null = Register-HostAlias -Name 'sql-01.corp.example'
+$Out = Protect-Text 'restart of GEN-DEV-AZUREDE | (GEN-MDEV-REPLIC) | sql-01 ok | gen-dev-azuredevops01 | 10.1.2.3 | other.corp.example'
+Assert-That ($Out -notmatch 'AZUREDE|REPLIC|sql-01|azuredevops|10\.1\.2\.3|corp\.example') 'no real name, IP or domain left' $Out
+Assert-That ($AliasByName['gen-mdev-replica02'] -ne $AliasByName['gen-mdev-replica01']) 'two hosts with the same 15-char prefix keep their own alias'
+
+Write-Host '=== SQL error text'
+$Np = New-Object Exception('... (provider: Named Pipes Provider, error: 40 - Could not open a connection to SQL Server)', (New-Object ComponentModel.Win32Exception 1326))
+Assert-That ((Get-SqlOpenErrorText $Np 10539) -like 'TCP to SQL did not answer within 10 s*') 'named-pipes error after 10 s is reported as a TCP timeout'
+Assert-That ((Get-SqlOpenErrorText $Np 300) -notlike 'TCP to SQL*') 'quick named-pipes error is reported as it is'
+
+Write-Host '=== SQL cluster layout'
+$ClusterModuleOk = $true; $SqlWaveTag = '*SQL_AG*'; $ClusterSkip = @{}
+$State = [ordered]@{
+    'sql-03.corp.example'       = [pscustomobject]@{ Wave = 'Wave3A_SQL_AG' }
+    'sql-10.corp.example'       = [pscustomobject]@{ Wave = 'Wave2B_SQL' }
+    'sql-07.corp.example'       = [pscustomobject]@{ Wave = 'Wave2A_SQL_AG' }
+    'web-01.corp.example'       = [pscustomobject]@{ Wave = 'Wave1' }
+}
+function Get-ClusterNode { param($Name, $Cluster, $ErrorAction)
+    if ($Cluster -like 'sql-07*') { throw 'There are no more endpoints available from the endpoint mapper' }
+    @([pscustomobject]@{ Name = 'SQL-03'; State = 'Up'; DrainStatus = 'NotInitiated' }, [pscustomobject]@{ Name = 'SQL-10'; State = 'Up'; DrainStatus = 'InProgress' }) }
+$P = @(Test-SqlClusterLayout)
+Assert-That ($P.Count -eq 2) 'node in a non-SQL_AG wave and a draining node are both found' "$($P.Count) problem(s)"
+Assert-That ($ClusterSkip.ContainsKey('sql-03.corp.example') -and $ClusterSkip.ContainsKey('sql-10.corp.example')) 'servers of that cluster are marked to skip'
+$State['sql-10.corp.example'].Wave = 'Wave3A_SQL_AG'; $ClusterSkip = @{}
+function Get-ClusterNode { param($Name, $Cluster, $ErrorAction)
+    if ($Cluster -like 'sql-07*') { throw 'endpoint mapper' }
+    @([pscustomobject]@{ Name = 'SQL-03'; State = 'Up'; DrainStatus = 'Completed' }, [pscustomobject]@{ Name = 'SQL-10'; State = 'Up'; DrainStatus = 'NotInitiated' }) }
+Assert-That (@(Test-SqlClusterLayout).Count -eq 0) 'all nodes in the SQL_AG wave, none draining: no problem'
+
+Write-Host '=== SQL port check (no SQL account used when the port is closed)'
+$SqlSeen = @{}; $SqlCredBlocked = $null; $SqlDisabled = $null
+$script:Impersonated = 0
+$SqlIdentity = New-Object psobject
+$SqlIdentity | Add-Member ScriptMethod Impersonate { $script:Impersonated++; throw 'IMPERSONATE CALLED' }
+function Test-SqlCall($Inst) {
+    $script:Impersonated = 0
+    try { $null = @(Invoke-SqlQuery -Instance $Inst -Query 'select 1' -Name 'test'); return 'no error' } catch { return "$_" }
+}
+$R = Test-SqlCall '127.0.0.1,14999'
+Assert-That ($R -like 'SQL port check: TCP 14999 is not reachable*' -and $script:Impersonated -eq 0) 'closed port: fails at once, account not used' $R
+$L = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0); $L.Start(); $Port = $L.LocalEndpoint.Port
+$R = Test-SqlCall "127.0.0.1,$Port"
+Assert-That ($script:Impersonated -eq 1) 'open port: goes on to the SQL logon' $R
+$L.Stop()
+$R = Test-SqlCall '127.0.0.1\INST1'
+Assert-That ($script:Impersonated -eq 1) 'named instance: no port check'
+
+Write-Host '=== SCCM client state'
+$U = { param($Kb, $Code, $Pct = 0, $Err = 0) [pscustomobject]@{ ArticleID = $Kb; Name = "Update $Kb"; EvaluationState = $Code; PercentComplete = $Pct; ErrorCode = $Err } }
+$S = ConvertTo-SccmState -Updates @((& $U '5001' 7 45), (& $U '5002' 14))
+Assert-That ($S.State -eq 'Busy' -and $S.Text -match 'KB5001 Installing 45%') 'installing update = Busy' $S.Text
+$S = ConvertTo-SccmState -Updates @((& $U '5003' 13 0 -2145124329))
+Assert-That ($S.State -eq 'Error' -and $S.Text -match '0x80240017') 'failed update = Error with hex code' $S.Text
+$S = ConvertTo-SccmState -Updates @((& $U '5004' 8)) -Reboot ([pscustomobject]@{ RebootPending = $true; IsHardRebootPending = $true; RebootDeadline = $null })
+Assert-That ($S.State -eq 'Ready' -and $S.Text -match 'reboot pending \(hard\)') 'waiting for reboot = Ready' $S.Text
+$S = ConvertTo-SccmState -Updates @()
+Assert-That ($S.State -eq 'Ready' -and $S.Text -eq 'SCCM: no missing updates') 'nothing missing = Ready'
+Assert-That ((ConvertTo-SccmState -NoClient).State -eq 'NoClient') 'no client'
+Assert-That ((ConvertTo-SccmState -ReadError 'RPC server unavailable').State -eq 'Unknown') 'not readable = Unknown'
+
+Write-Host '=== Run lock'
+$LockDir = New-TestDir 'lock'
+function Get-LockPath { param([string]$Server) Join-Path $LockDir "$Server.lock" }
+$RunId = 'RUN-A'; $RunStart = Get-Date; $DryRun = $false; $LocksHeld = @{}; $LockStaleHours = 6
+Assert-That ($null -eq (Lock-Server 'srv1')) 'free server: taken'
+Assert-That ((Get-Content (Get-LockPath 'srv1') -Raw) -match 'RunId=RUN-A') 'marker names this run'
+Assert-That ($null -eq (Lock-Server 'srv1')) 'own marker: refreshed, still held'
+Set-Content -LiteralPath (Get-LockPath 'srv2') -Value "RunId=RUN-B`r`nHost=OTHERHOST`r`nUser=DOM\other" -Encoding Ascii
+$R = Lock-Server 'srv2'
+Assert-That ($R -like 'another run is working on this server (run RUN-B*') 'fresh marker of another run: skipped' $R
+Assert-That ($AliasByName.ContainsKey('OTHERHOST') -and $AliasByName.ContainsKey('DOM\other')) "other run's host and account get aliases (not in the bundle)"
+(Get-Item -LiteralPath (Get-LockPath 'srv2')).LastWriteTime = (Get-Date).AddHours(-7)
+Assert-That ($null -eq (Lock-Server 'srv2')) 'stale marker (7 h): taken over'
+$DryRun = $true
+Assert-That ($null -eq (Lock-Server 'srv3') -and -not (Test-Path (Get-LockPath 'srv3'))) 'dry run: nothing written'
+$DryRun = $false
+Set-Content -LiteralPath (Get-LockPath 'srv4') -Value "RunId=RUN-C" -Encoding Ascii
+Unlock-AllServers
+Assert-That (-not (Test-Path (Get-LockPath 'srv1')) -and -not (Test-Path (Get-LockPath 'srv2'))) 'end of run: own markers removed'
+Assert-That (Test-Path (Get-LockPath 'srv4')) "end of run: other run's marker left alone"
+Remove-Item -LiteralPath $LockDir -Recurse -Force
+
+Write-Host '=== -Debug mail'
+$BundleDir = New-TestDir 'bundle'
+'log' | Set-Content (Join-Path $BundleDir 'run.log'); 'x' | Set-Content (Join-Path $BundleDir 'summary_report.csv')
+$SettingsPath = 'settings.psd1'; $LeakReportPath = 'sanitizer_check.txt'; $ScriptVersion = 'test'; $RunMode = 'LIVE'; $CsvTag = 'waves'; $RunId = 'RUN-A'
+$RunWatch = [Diagnostics.Stopwatch]::StartNew(); $script:RunCompleted = $true; $script:ExitCode = 3
+$script:Mails = New-Object System.Collections.Generic.List[object]
+function Send-MailMessage { param($SmtpServer, $Port, $From, $To, $Subject, $Body, $Attachments, [switch]$UseSsl, $ErrorAction) $script:Mails.Add([pscustomobject]@{ To = $To; Subject = $Subject; Attachments = $Attachments; Port = $Port }) }
+$LocalSettings = @{ MailSmtpServer = 'smtp.test'; MailFrom = 'from@test'; MailTo = 'to@test' }
+$MailDebug = $false; Send-DebugMail -Clean $true
+Assert-That ($script:Mails.Count -eq 0) 'no -Debug: no mail'
+$MailDebug = $true; Send-DebugMail -Clean $false
+Assert-That ($script:Mails.Count -eq 0) 'leak check not clean: no mail'
+$LocalSettings = @{ MailSmtpServer = 'smtp.test' }; Send-DebugMail -Clean $true
+Assert-That ($script:Mails.Count -eq 0) 'mail settings missing: no mail'
+$LocalSettings = @{ MailSmtpServer = 'smtp.test'; MailFrom = 'from@test'; MailTo = 'to@test' }; Send-DebugMail -Clean $true
+$M = $script:Mails[0]
+Assert-That ($script:Mails.Count -eq 1 -and @($M.Attachments).Count -eq 2 -and @($M.Attachments | Where-Object { $_ -like '*.zip' }).Count -eq 0) 'clean run with -Debug: each bundle file attached, no zip'
+Assert-That ($M.Subject -like '*ATTENTION REQUIRED' -and $M.Port -eq 25 -and "$($M.To)" -eq 'to@test') 'subject has the result, port 25, address from the settings file' $M.Subject
+Remove-Item -LiteralPath $BundleDir -Recurse -Force

@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.12.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.13.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -120,6 +120,22 @@
     prerequisites missing) | 2 unexpected fatal error | 3 finished but
     ATTENTION REQUIRED (see the summary).
 
+    -Debug (common parameter): at the end the debug bundle files are mailed
+    as separate attachments (no zip), only when the leak check is CLEAN.
+    Settings in Staged-Reboot.settings.psd1: MailSmtpServer, MailFrom,
+    MailTo, optional MailPort (25) and MailUseSsl.
+
+    Run lock: a LIVE run writes C:\ProgramData\Staged-Reboot\run.lock on
+    every server it reaches and removes it at the end. Another run skips a
+    server with a fresh marker of a different run (stale after 6 hours).
+
+    SCCM: a server whose SCCM client is downloading/installing/verifying an
+    update is not rebooted in its wave; after the last wave the script waits
+    up to 30 min for SCCM, then reboots it with its wave's rules, or skips it.
+
+    Scheduled runs without a stored password: Install-StagedRebootTask.ps1
+    (gMSA + scheduled task), see readme.txt section 6a.
+
     SQL_AG waves additionally need, on the host running this script:
       * FailoverClusters PowerShell module (RSAT: Failover Clustering Tools)
       * Network: TCP 1433 (or the instance port; UDP 1434 for named
@@ -218,6 +234,9 @@ param(
 #              expected builds file (-ExpectedBuildsPath) or, without it, the
 #              newest build of the same Windows version in this run
 #              -> OK / BEHIND (BEHIND = ATTENTION REQUIRED)
+#            Before each reboot: run lock (another run on the server ->
+#            skipped) and SCCM check (installing -> deferred to after the
+#            last wave, still installing after 30 min -> skipped).
 # - Stage 4: Console / log summary
 # - Final  : alias map, sanitizer leak check, debug bundle zip (always runs)
 #
@@ -237,26 +256,34 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.12.0'
+$ScriptVersion = '2.13.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
 $ForceRebootAll = [bool]$RebootAll     # no -RebootAll = only servers flagged as pending reboot
-# -DomainSuffix not given: take it from the local settings file next to the
-# script (kept out of git - the repository is public)
-$SettingsPath       = Join-Path $PSScriptRoot 'Staged-Reboot.settings.psd1'
+# Local settings file next to the script (kept out of git - the repository is
+# public): DomainSuffix (when -DomainSuffix is not given) and the mail settings
+# for -Debug.
+$SettingsPath  = Join-Path $PSScriptRoot 'Staged-Reboot.settings.psd1'
+$LocalSettings = @{}
+if (Test-Path -LiteralPath $SettingsPath -PathType Leaf) {
+    try { $LocalSettings = Import-PowerShellDataFile -LiteralPath $SettingsPath -ErrorAction Stop }
+    catch {
+        Write-Host "Settings file $SettingsPath could not be read: $($_.Exception.Message) Nothing was changed." -ForegroundColor Red
+        exit 1
+    }
+}
 $DomainSuffixSource = 'parameter'
 if (-not $PSBoundParameters.ContainsKey('DomainSuffix')) {
     $DomainSuffixSource = 'none'
-    if (Test-Path -LiteralPath $SettingsPath -PathType Leaf) {
-        try { $LocalSettings = Import-PowerShellDataFile -LiteralPath $SettingsPath -ErrorAction Stop }
-        catch {
-            Write-Host "Settings file $SettingsPath could not be read: $($_.Exception.Message) Nothing was changed." -ForegroundColor Red
-            exit 1
-        }
-        if ($LocalSettings.DomainSuffix) { $DomainSuffix = [string]$LocalSettings.DomainSuffix; $DomainSuffixSource = 'settings file' }
-    }
+    if ($LocalSettings.DomainSuffix) { $DomainSuffix = [string]$LocalSettings.DomainSuffix; $DomainSuffixSource = 'settings file' }
 }
+# -Debug (common parameter): mail the debug files at the end (Send-DebugMail).
+# PowerShell 5.1 turns -Debug into DebugPreference 'Inquire', which would stop
+# at every Write-Debug of a module and wait for a key - fatal in a scheduled
+# task - so it is set back to SilentlyContinue.
+$MailDebug = $PSBoundParameters.ContainsKey('Debug') -and [bool]$PSBoundParameters['Debug']
+if ($MailDebug) { $DebugPreference = 'SilentlyContinue' }
 $DomainSuffix   = "$DomainSuffix".Trim()
 if ($DomainSuffix -and -not $DomainSuffix.StartsWith('.')) { $DomainSuffix = ".$DomainSuffix" }
 $DomainCore     = $DomainSuffix.TrimStart('.')
@@ -277,6 +304,12 @@ $SqlStopReason             = $null     # set when SQL_AG work is stopped: no fur
 $SqlDisabled               = $null     # set when the SQL account cannot be used at all: no SQL query is sent
 $ClusterLayoutProblems     = @()       # Test-SqlClusterLayout results (end of Stage 1)
 $ClusterSkip               = @{}       # Server -> reason: not rebooted in this run (SQL cluster check)
+$LockRelPath               = 'C$\ProgramData\Staged-Reboot\run.lock'   # run lock marker, under \\<server>\
+$LockStaleHours            = 6         # a marker not refreshed for this long belongs to a dead run
+$LocksHeld                 = @{}       # Server -> marker path this run wrote (removed at the end)
+$SccmBusyWaitMinutes       = 30        # after the last wave: max wait for SCCM installs to finish
+$SccmPollSeconds           = 60
+$SccmDeferred              = New-Object System.Collections.Generic.List[string]   # servers SCCM was busy on
 $RunCompleted              = $false
 $ExitCode                  = 0
 
@@ -2083,6 +2116,176 @@ function Exit-SqlMaintenance {
 }
 
 # ------------------------------------------------------------------------------
+# Run lock: one run per server at a time
+# A marker file on the server names the run working on it. Another run (a
+# second window, another admin host) skips a server with a fresh marker of a
+# different run. This run writes its markers at the end of Stage 1, refreshes
+# them before every wave and removes them at the end (Complete-Run, also after
+# an error or Ctrl+C). A marker not refreshed for $LockStaleHours hours is left
+# by a run that died: it is taken over with a WARN. Dry runs only read markers.
+# ------------------------------------------------------------------------------
+function Get-LockPath {
+    param([string]$Server)
+    return "\\$Server\$LockRelPath"
+}
+
+# Marker of the given file: RunId, Host, User, AgeHours (since the last
+# refresh, by the file time). $null when there is none.
+function Read-RunLock {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $Item = Get-Item -LiteralPath $Path -ErrorAction Stop
+    $Data = @{}
+    foreach ($L in ([System.IO.File]::ReadAllText($Path) -split "`r?`n")) { if ($L -match '^(\w+)=(.*)$') { $Data[$Matches[1]] = $Matches[2].Trim() } }
+    # The other run's host and account must not reach the debug bundle in clear text
+    if ($Data['Host']) { $null = Register-HostAlias -Name $Data['Host'] -Kind 'HOST' }
+    if ($Data['User']) { $null = Register-Alias -Name $Data['User'] -Kind 'ACCOUNT' }
+    return [PSCustomObject]@{
+        RunId    = [string]$Data['RunId']
+        Host     = [string]$Data['Host']
+        User     = [string]$Data['User']
+        AgeHours = ((Get-Date).ToUniversalTime() - $Item.LastWriteTimeUtc).TotalHours
+    }
+}
+
+# Takes or refreshes this run's marker. Returns $null when this run holds the
+# server (in a dry run: would hold it), else the reason to skip the server.
+# Never throws.
+function Lock-Server {
+    param([string]$Server)
+    $Path = Get-LockPath -Server $Server
+    try {
+        $Other = Read-RunLock -Path $Path
+        if ($Other -and $Other.RunId -ne $RunId) {
+            $Who = "run $($Other.RunId) from $($Other.Host) as $($Other.User), marker refreshed $([math]::Round($Other.AgeHours * 60)) min ago"
+            if ($Other.AgeHours -lt $LockStaleHours) { return "another run is working on this server ($Who)" }
+            Write-Log "[Lock][$Server] Marker of a run that is not active any more ($Who, older than $LockStaleHours h) - taken over." 'WARN' -Code 'lock.stale'
+            if (-not $DryRun) { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop }
+        }
+        if ($DryRun) { return $null }
+
+        $Dir = Split-Path -Path $Path -Parent
+        if (-not (Test-Path -LiteralPath $Dir)) { $null = New-Item -Path $Dir -ItemType Directory -Force -ErrorAction Stop }
+        $Body  = "RunId=$RunId`r`nHost=$env:COMPUTERNAME`r`nUser=$env:USERDOMAIN\$env:USERNAME`r`nStarted=$(Format-Time $RunStart)`r`n"
+        $Bytes = [System.Text.Encoding]::ASCII.GetBytes($Body)
+        # CreateNew for a new marker: when two runs start at the same moment only one creates it
+        $Mode  = if ($LocksHeld.ContainsKey($Server)) { [System.IO.FileMode]::Create } else { [System.IO.FileMode]::CreateNew }
+        try {
+            $Fs = [System.IO.File]::Open($Path, $Mode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+            try { $Fs.Write($Bytes, 0, $Bytes.Length) } finally { $Fs.Dispose() }
+        } catch {
+            $Other = Read-RunLock -Path $Path
+            if ($Other -and $Other.RunId -ne $RunId) { return "another run is working on this server (run $($Other.RunId) from $($Other.Host) as $($Other.User), started a moment ago)" }
+            throw
+        }
+        if (-not $LocksHeld.ContainsKey($Server)) {
+            $LocksHeld[$Server] = $Path
+            Write-Log "[Lock][$Server] Run marker written: $Path" 'DEBUG' -Code 'lock.taken'
+        }
+        return $null
+    } catch {
+        return "run marker could not be written or read ($Path): $(Get-InnermostMessage $_.Exception)"
+    }
+}
+
+# Removes this run's markers. Never throws.
+function Unlock-AllServers {
+    foreach ($Server in @($LocksHeld.Keys)) {
+        $Path = $LocksHeld[$Server]
+        try {
+            $Mine = Read-RunLock -Path $Path
+            if ($Mine -and $Mine.RunId -eq $RunId) { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop }
+            $LocksHeld.Remove($Server)
+            Write-Log "[Lock][$Server] Run marker removed." 'TRACE' -Code 'lock.released'
+        } catch {
+            Write-Log "[Lock][$Server] Run marker could not be removed: $(Get-InnermostMessage $_.Exception). It expires after $LockStaleHours h, or delete $Path by hand." 'WARN' -Code 'lock.release.error'
+        }
+    }
+}
+
+# ------------------------------------------------------------------------------
+# SCCM client (Configuration Manager) on the server: update install state
+# Read from root\ccm\ClientSDK through WMI over DCOM, else PowerShell remoting
+# (both with the same 5-minute failure cache as the status checks).
+# Busy = an update is being downloaded, installed or verified right now. A
+# reboot then can break the install, so the server is deferred until after the
+# last wave (Invoke-Wave -Final).
+# ------------------------------------------------------------------------------
+$SccmEvalStates = @{
+    0 = 'None'; 1 = 'Available'; 2 = 'Submitted'; 3 = 'Detecting'; 4 = 'PreDownload'; 5 = 'Downloading'
+    6 = 'WaitInstall'; 7 = 'Installing'; 8 = 'PendingSoftReboot'; 9 = 'PendingHardReboot'; 10 = 'WaitReboot'
+    11 = 'Verifying'; 12 = 'InstallComplete'; 13 = 'Error'; 14 = 'WaitServiceWindow'; 15 = 'WaitUserLogon'
+    16 = 'WaitUserLogoff'; 17 = 'WaitJobUserLogon'; 18 = 'WaitUserReconnect'; 19 = 'PendingUserLogoff'
+    20 = 'PendingUpdate'; 21 = 'WaitingRetry'; 22 = 'WaitPresModeOff'; 23 = 'WaitForOrchestration'
+}
+$SccmBusyStates = @(2, 3, 4, 5, 6, 7, 11)
+
+# Raw SCCM client data -> State + one-line text. Pure function (unit-tested).
+#   State: Busy | Error | Ready | NoClient | Unknown
+function ConvertTo-SccmState {
+    param($Updates, $Reboot, [string]$ReadError, [switch]$NoClient)
+    if ($NoClient)  { return [PSCustomObject]@{ State = 'NoClient'; Text = 'no SCCM client'; Updates = @() } }
+    if ($ReadError) { return [PSCustomObject]@{ State = 'Unknown'; Text = "SCCM client not readable: $ReadError"; Updates = @() } }
+    $List = @(foreach ($U in @($Updates)) {
+        if ($null -eq $U) { continue }
+        $Code = [int]$U.EvaluationState
+        $Name = if ("$($U.ArticleID)") { "KB$($U.ArticleID)" } else { "$($U.Name)" }
+        $Text = "$Name $(if ($SccmEvalStates.ContainsKey($Code)) { $SccmEvalStates[$Code] } else { "state $Code" })"
+        if ($SccmBusyStates -contains $Code -and [int]$U.PercentComplete -gt 0) { $Text += " $([int]$U.PercentComplete)%" }
+        if ($Code -eq 13 -and $U.ErrorCode) { $Text += (' 0x{0:X8}' -f [uint32]([int64]$U.ErrorCode -band [int64]4294967295)) }
+        [PSCustomObject]@{ Code = $Code; Text = $Text; Title = "$($U.Name)" }
+    })
+    $State = if (@($List | Where-Object { $SccmBusyStates -contains $_.Code }).Count)  { 'Busy' }
+             elseif (@($List | Where-Object { $_.Code -eq 13 }).Count)              { 'Error' }
+             else                                                                    { 'Ready' }
+    $Text = if ($List.Count -eq 0) { 'SCCM: no missing updates' } else { "SCCM: $(($List | ForEach-Object { $_.Text }) -join ', ')" }
+    if ($Reboot -and $Reboot.RebootPending) {
+        $Text += " | SCCM reboot pending$(if ($Reboot.IsHardRebootPending) { ' (hard)' })"
+        if ($Reboot.RebootDeadline -and ([datetime]$Reboot.RebootDeadline).Year -gt 1970) { $Text += ", deadline $(Format-Time ([datetime]$Reboot.RebootDeadline))" }
+    }
+    return [PSCustomObject]@{ State = $State; Text = $Text; Updates = $List }
+}
+
+# Never throws. -Level: log level of the result line.
+function Get-SccmUpdateState {
+    param([string]$Server, [ValidateSet('TRACE', 'DEBUG')][string]$Level = 'DEBUG')
+    $Sw = New-Stopwatch
+    $Errors = New-Object System.Collections.Generic.List[string]
+    $Result = $null
+    foreach ($Protocol in 'Dcom', 'Wsman') {
+        $Cache = if ($Protocol -eq 'Dcom') { $WmiFailures } else { $WinRmFailures }
+        $F = $Cache[$Server]
+        if ($null -ne $F -and ((Get-Date) - $F.At).TotalMinutes -lt 5) { $Errors.Add("$Protocol skipped (failed $([math]::Round(((Get-Date) - $F.At).TotalSeconds)) s ago)"); continue }
+        $Cim = $null
+        try {
+            if ($Protocol -eq 'Dcom') {
+                $null = Test-TcpPort -ComputerName $Server -Port 135 -TimeoutMs 1500
+                $Cim = New-CimSession -ComputerName $Server -SessionOption $WmiOptions -OperationTimeoutSec 30 -ErrorAction Stop
+            } else {
+                $Cim = New-CimSession -ComputerName $Server -OperationTimeoutSec 30 -ErrorAction Stop
+            }
+            try { $null = Get-CimInstance -CimSession $Cim -Namespace 'root/ccm' -ClassName 'SMS_Client' -ErrorAction Stop }
+            catch {
+                if ((Get-InnermostMessage $_.Exception) -match 'Invalid namespace|Invalid class') { $Result = ConvertTo-SccmState -NoClient; break }
+                throw
+            }
+            $Updates = @(Get-CimInstance -CimSession $Cim -Namespace 'root/ccm/ClientSDK' -ClassName 'CCM_SoftwareUpdate' -ErrorAction Stop)
+            $Reboot  = $null
+            try { $Reboot = Invoke-CimMethod -CimSession $Cim -Namespace 'root/ccm/ClientSDK' -ClassName 'CCM_ClientUtilities' -MethodName 'DetermineIfRebootPending' -ErrorAction Stop } catch {}
+            $Result = ConvertTo-SccmState -Updates $Updates -Reboot $Reboot
+            break
+        } catch {
+            $Errors.Add("$Protocol`: $((Get-InnermostMessage $_.Exception).TrimEnd('.'))")
+        } finally {
+            if ($null -ne $Cim) { Remove-CimSession -CimSession $Cim -ErrorAction SilentlyContinue }
+        }
+    }
+    if ($null -eq $Result) { $Result = ConvertTo-SccmState -ReadError ($Errors -join '; ') }
+    Write-Log "[SCCM][$Server] $($Result.Text) ($($Sw.ElapsedMilliseconds) ms)" $Level -Code 'sccm.state' -Data ([ordered]@{ state = $Result.State; updates = @($Result.Updates | ForEach-Object { $_.Title + ' | ' + $_.Text }); errors = @($Errors) })
+    return $Result
+}
+
+# ------------------------------------------------------------------------------
 # Reboot
 # ------------------------------------------------------------------------------
 function Invoke-RemoteReboot {
@@ -2106,7 +2309,9 @@ function Invoke-RemoteReboot {
 }
 
 function Invoke-Wave {
-    param([string]$WaveName, [string[]]$Servers)
+    param([string]$WaveName, [string[]]$Servers, [switch]$Final)
+    # -Final: second pass after the last wave for servers SCCM was busy on;
+    # a server that is still busy is skipped instead of deferred again.
 
     $Ctx.Wave = $WaveName
     $WaveSw   = New-Stopwatch
@@ -2117,7 +2322,7 @@ function Invoke-Wave {
     if ($IsSql) { $Steps += 'SQL AG maintenance' }
     if ($IsF5)  { $Steps += 'F5 drain' }
     $Mode = if ($Serial) { "$($Steps -join ' + '), one node at a time" } else { 'parallel' }
-    Write-Log "=== Starting wave '$WaveName' ($($Servers.Count) server(s), $Mode) ===" 'INFO' -Code 'wave.start' -Data ([ordered]@{ servers = $Servers; mode = $Mode })
+    Write-Log "=== Starting wave '$WaveName' ($($Servers.Count) server(s), $Mode)$(if ($Final) { ' - servers deferred while SCCM was installing' }) ===" 'INFO' -Code 'wave.start' -Data ([ordered]@{ servers = $Servers; mode = $Mode; final = [bool]$Final })
 
     $Batch = @{}
     foreach ($Server in $Servers) {
@@ -2147,6 +2352,29 @@ function Invoke-Wave {
                 } else {
                     $St.Action = 'Skipped (no reboot required)'
                     Write-Log "[Reboot][$Server] SKIPPED - no reboot required." 'INFO' -Code 'server.skip'
+                }
+                continue
+            }
+
+            # Another run working on this server: hands off
+            $LockReason = Lock-Server -Server $Server
+            if ($LockReason) {
+                $St.Action = 'Skipped (locked by another run)'
+                $St.Error  = $LockReason
+                Write-Log "[Lock][$Server] SKIPPED - $LockReason. Nothing was changed on this server." 'WARN' -Code 'server.skip.locked'
+                continue
+            }
+            # SCCM still downloading/installing an update: no reboot now
+            $Sccm = Get-SccmUpdateState -Server $Server
+            if ($Sccm.State -eq 'Busy') {
+                if (-not $Final) {
+                    $St.Action = 'Deferred (SCCM busy)'
+                    if (-not $SccmDeferred.Contains($Server)) { $SccmDeferred.Add($Server) }
+                    Write-Log "[SCCM][$Server] DEFERRED - $($Sccm.Text). Not rebooted now; tried again after the last wave (waits up to $SccmBusyWaitMinutes min for SCCM)." 'WARN' -Code 'server.defer.sccm'
+                } else {
+                    $St.Action = 'Skipped (SCCM busy)'
+                    $St.Error  = $Sccm.Text
+                    Write-Log "[SCCM][$Server] SKIPPED - SCCM is still busy after the wait: $($Sccm.Text). Not rebooted." 'WARN' -Code 'server.skip.sccm'
                 }
                 continue
             }
@@ -2393,7 +2621,7 @@ function Write-HtmlReport {
         & $Add "<tr class=wave><td colspan=$($Cols.Count)>$WaveNo. $(& $Enc $W) <span class=small>($($Members.Count) server$(if ($Members.Count -ne 1) { 's' }))</span>$Tag</td></tr>`n"
         foreach ($Server in $Members) {
             $R   = $ByServer[$Server]
-            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in @('Error', 'Skipped (reboot state unknown)', 'Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Skipped (SQL cluster check)', 'Not reached')) -or
+            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in @('Error', 'Skipped (reboot state unknown)', 'Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Skipped (SQL cluster check)', 'Skipped (SCCM busy)', 'Deferred (SCCM busy)', 'Skipped (locked by another run)', 'Not reached')) -or
                    $R.BuildAttention -or $R.SqlAttention -or ($R.F5State -eq 'DRAINED')
             $RowClass = if ($Bad) { 'bad' } elseif ($R.Status -eq 'Rebooted') { 'good' } else { '' }
             $CheckClass = if ($R.BuildCheck -eq 'OK') { 'ok' } elseif ($R.BuildAttention) { 'badt' } else { 'warnt' }
@@ -2405,6 +2633,7 @@ function Write-HtmlReport {
             if ($R.F5State)          { $Notes += "F5: $($R.F5State)" }
             if ($R.ClusterNodeState) { $Notes += "Cluster node: $($R.ClusterNodeState)" }
             if ($R.SqlAfter)         { $Notes += "SQL: $($R.SqlAfter)" }
+            if ($R.SccmAfter -and $R.SccmAfter -ne 'SCCM: no missing updates') { $Notes += $R.SccmAfter }
             if ($R.Error)            { $Notes += "Error: $($R.Error)" }
             $StatusClass = if ($R.Status -eq 'Rebooted') { 'ok' } elseif ($R.Status -in @('Unreachable', 'NOT REBOOTED')) { 'badt' } else { '' }
             $Cells = @("<b class=nw>$(& $Enc $R.Alias)</b>")
@@ -2425,6 +2654,58 @@ function Write-HtmlReport {
 }
 
 # ------------------------------------------------------------------------------
+# -Debug: mail the debug bundle files (one attachment each, no zip) to the
+# address in the local settings file - only when the leak check is CLEAN.
+# Settings (Staged-Reboot.settings.psd1): MailSmtpServer, MailFrom, MailTo,
+# optional MailPort (25) and MailUseSsl. Never throws.
+# ------------------------------------------------------------------------------
+function Send-DebugMail {
+    param([bool]$Clean)
+    if (-not $MailDebug) { return }
+    $Missing = @('MailSmtpServer', 'MailFrom', 'MailTo' | Where-Object { -not $LocalSettings[$_] })
+    if ($Missing.Count -gt 0) {
+        Write-Host "  -Debug: mail NOT sent - $($Missing -join ', ') missing in $SettingsPath (see Staged-Reboot.settings.example.psd1)." -ForegroundColor Yellow
+        return
+    }
+    if (-not $Clean) {
+        Write-Host "  -Debug: mail NOT sent - the leak check found possible real names or addresses. See $LeakReportPath" -ForegroundColor Red
+        return
+    }
+    try {
+        # Smallest files first, up to 20 MB in all (common mail size limits)
+        $Attach = New-Object System.Collections.Generic.List[string]
+        $Left   = New-Object System.Collections.Generic.List[string]
+        $Sum    = 0
+        foreach ($F in @(Get-ChildItem -LiteralPath $BundleDir -File | Sort-Object -Property Length)) {
+            if ($Sum + $F.Length -le 20MB) { $Attach.Add($F.FullName); $Sum += $F.Length } else { $Left.Add("$($F.Name) ($([math]::Round($F.Length / 1MB, 1)) MB)") }
+        }
+        $Result = if (-not $script:RunCompleted) { 'INCOMPLETE' } elseif ($script:ExitCode -eq 3) { 'ATTENTION REQUIRED' } else { 'SUCCESS' }
+        $Body = @(
+            "Staged-Reboot $ScriptVersion - run $RunId"
+            "Mode: $RunMode | CSV: $CsvTag | Result: $Result | Exit code: $($script:ExitCode)"
+            ("Duration: {0:hh\:mm\:ss}" -f $RunWatch.Elapsed)
+            "Attached: $(@($Attach | ForEach-Object { Split-Path -Path $_ -Leaf }) -join ', ')"
+        )
+        if ($Left.Count -gt 0) { $Body += "Not attached (over 20 MB in all): $($Left -join ', ') - in the debug bundle zip on the admin host" }
+        $Mail = @{
+            SmtpServer  = [string]$LocalSettings.MailSmtpServer
+            Port        = if ($LocalSettings.MailPort) { [int]$LocalSettings.MailPort } else { 25 }
+            From        = [string]$LocalSettings.MailFrom
+            To          = @($LocalSettings.MailTo)
+            Subject     = Protect-Text "Staged-Reboot $RunMode $CsvTag $RunId - $Result"
+            Body        = Protect-Text ($Body -join "`r`n")
+            Attachments = $Attach.ToArray()
+            ErrorAction = 'Stop'
+        }
+        if ($LocalSettings.MailUseSsl) { $Mail.UseSsl = $true }
+        Send-MailMessage @Mail
+        Write-Host "  -Debug: debug files mailed ($($Attach.Count) file(s), $([math]::Round($Sum / 1KB)) KB)." -ForegroundColor Green
+    } catch {
+        Write-Host "  -Debug: mail FAILED: $(Get-InnermostMessage $_.Exception)" -ForegroundColor Red
+    }
+}
+
+# ------------------------------------------------------------------------------
 # Always runs at the end (also after an abort, a fatal error or Ctrl+C)
 # ------------------------------------------------------------------------------
 function Complete-Run {
@@ -2432,6 +2713,7 @@ function Complete-Run {
     if (-not $script:RunCompleted) {
         Write-Log "Run did not complete normally (abort before start, fatal error or Ctrl+C) - see the entries above." 'WARN' -Code 'run.incomplete'
     }
+    Unlock-AllServers
 
     # Every error PowerShell recorded, including the ones the script handled
     try {
@@ -2482,6 +2764,7 @@ function Complete-Run {
         foreach ($K in ($Leaks.Keys | Sort-Object)) { Write-Host "    $K (x$($Leaks[$K]))" -ForegroundColor Red }
     }
     Write-Host "  Real-name files (keep on this host):     $LocalDir" -ForegroundColor Gray
+    Send-DebugMail -Clean ($Leaks.Count -eq 0)
     Write-Host ""
 }
 
@@ -2501,6 +2784,7 @@ try {
         ExpectedBuildsPath = $ExpectedBuildsPath
         LogLevel = $LogLevel; ShutdownGraceSeconds = $ShutdownGraceSeconds; PollIntervalSeconds = $PollIntervalSeconds
         ClockSkewToleranceMinutes = $ClockSkewToleranceMinutes; ShutdownReason = $ShutdownReason
+        MailDebug = $MailDebug; SettingsFileKeys = @($LocalSettings.Keys | Sort-Object)
         BoundParameters = @($PSBoundParameters.Keys)
     })
 
@@ -2562,6 +2846,7 @@ try {
             SqlAgs       = @()
             SqlPaused    = $false
             SqlTouched   = $false   # an AG was failed over from this node
+            SccmBefore   = ''       # SCCM client state at the pre-check
             Timing       = [ordered]@{}
             Timeline     = New-Object System.Collections.Generic.List[object]
             LastPoll     = ''
@@ -2753,6 +3038,9 @@ try {
             $PreData[$Server] = $Info
             Write-Log "[Pre-Check][$Server] ONLINE | Build: $($Info.BuildVer) [$($Info.OsName)] | LastBoot: $($Info.LastBoot) | Uptime: $($Info.Uptime) | NeedsReboot: $(Format-Flag $Info.NeedsReboot) $(if ($Info.PendingReasons) { "($($Info.PendingReasons))" })"
             Write-RebootEvents -Server $Server -Since (Get-Date).AddDays(-2) -Max 15 -Label 'pre-check, last 48 h'
+            $Sccm = Get-SccmUpdateState -Server $Server
+            $St.SccmBefore = $Sccm.Text
+            if ($Sccm.State -ne 'Ready') { Write-Log "[Pre-Check][$Server] $($Sccm.Text)" $(if ($Sccm.State -eq 'NoClient') { 'INFO' } else { 'WARN' }) -Code 'precheck.sccm' }
             if ($St.Wave -like $SqlWaveTag) {
                 $PreSql[$Server] = Get-SqlAgSummary -Instance $St.SqlInstance
                 $Level = if ($PreSql[$Server].AllHealthy) { 'INFO' } else { 'WARN' }
@@ -2765,6 +3053,17 @@ try {
         }
     }
     $Ctx.Server = ''
+
+    # Run lock: mark every reachable server as worked on by this run (LIVE),
+    # or show which ones another run holds (both modes)
+    foreach ($Server in @($State.Keys)) {
+        if ($null -eq $PreData[$Server]) { continue }
+        $Ctx.Server = $Server
+        $LockReason = Lock-Server -Server $Server
+        if ($LockReason) { Write-Log "[Pre-Check][$Server] Run lock: $LockReason - this server will be SKIPPED." 'WARN' -Code 'precheck.locked' }
+    }
+    $Ctx.Server = ''
+    if ($LocksHeld.Count -gt 0) { Write-Log "Run markers written on $($LocksHeld.Count) server(s) ($LockRelPath)." 'DEBUG' -Code 'lock.summary' }
 
     # SQL clusters: every node in a SQL_AG wave, and no node paused/draining
     $ClusterLayoutProblems = @(Test-SqlClusterLayout)
@@ -2789,7 +3088,34 @@ try {
     $AbortReason = $null
     try {
         foreach ($WaveName in $SortedWaves) {
+            foreach ($S in @($LocksHeld.Keys)) { $null = Lock-Server -Server $S }   # refresh the markers
             Invoke-Wave -WaveName $WaveName -Servers $WaveGroups[$WaveName].ToArray()
+        }
+
+        # Servers SCCM was installing on: wait (all together) until SCCM is
+        # done, then reboot them with their own wave's rules. Still busy after
+        # the wait = skipped (Invoke-Wave -Final).
+        if ($SccmDeferred.Count -gt 0) {
+            $Ctx.Wave = 'SCCM'
+            Write-Log "=== SCCM: $($SccmDeferred.Count) server(s) deferred while SCCM was installing - waiting up to $SccmBusyWaitMinutes min: $($SccmDeferred -join ', ') ===" 'INFO' -Code 'sccm.final.start'
+            $Busy     = @($SccmDeferred)
+            $Deadline = (Get-Date).AddMinutes($SccmBusyWaitMinutes)
+            if ($DryRun) {
+                Write-Log "[DRY-RUN][SCCM] Would check every $SccmPollSeconds s until SCCM is done on all of them, then reboot them wave by wave." 
+            } else {
+                while ($true) {
+                    $Busy = @($Busy | Where-Object { $Ctx.Server = $_; (Get-SccmUpdateState -Server $_ -Level 'TRACE').State -eq 'Busy' })
+                    $Ctx.Server = ''
+                    if ($Busy.Count -eq 0 -or (Get-Date) -ge $Deadline) { break }
+                    foreach ($S in @($LocksHeld.Keys)) { $null = Lock-Server -Server $S }
+                    Start-Sleep -Seconds $SccmPollSeconds
+                }
+                Write-Log "[SCCM] Wait done$(if ($Busy.Count) { "; still busy: $($Busy -join ', ') (will be skipped)" } else { ': SCCM finished on all of them' })." $(if ($Busy.Count) { 'WARN' } else { 'INFO' }) -Code 'sccm.final.end'
+            }
+            foreach ($WaveName in $SortedWaves) {
+                $Again = @($SccmDeferred | Where-Object { $State[$_].Wave -eq $WaveName })
+                if ($Again.Count -gt 0) { Invoke-Wave -WaveName $WaveName -Servers $Again -Final }
+            }
         }
     } catch {
         $AbortReason = $_.Exception.Message
@@ -2859,6 +3185,7 @@ try {
             }
         }
 
+        $SccmAfter    = if ($null -ne $Post) { (Get-SccmUpdateState -Server $Server).Text } else { '' }
         $ClusterState = ''
         $SqlAfter     = $null
         $SqlAttention = $false
@@ -2931,6 +3258,8 @@ try {
             ClusterPauseSeconds    = $T['ClusterPauseSeconds']
             ClusterRejoinSeconds   = $T['ClusterRejoinSeconds']
             AgResyncSeconds        = $T['AgResyncSeconds']
+            SccmBefore             = $St.SccmBefore
+            SccmAfter              = $SccmAfter
             Error                  = (@($St.Error, $PostError) | Where-Object { $_ }) -join ' | '
         }
     })
@@ -3016,6 +3345,8 @@ try {
     $Skipped      = @($Summary | Where-Object { $_.Action -eq 'Skipped (no reboot required)' }).Count
     $SkipUnknown  = @($Summary | Where-Object { $_.Action -eq 'Skipped (reboot state unknown)' })
     $SqlSkipped   = @($Summary | Where-Object { $_.Action -in @('Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Skipped (SQL cluster check)') })
+    $SccmSkipped  = @($Summary | Where-Object { $_.Action -in @('Skipped (SCCM busy)', 'Deferred (SCCM busy)') })
+    $LockSkipped  = @($Summary | Where-Object { $_.Action -eq 'Skipped (locked by another run)' })
     $Errors       = @($Summary | Where-Object { $_.Action -eq 'Error' }).Count
     $NotReached   = @($Summary | Where-Object { $_.Action -eq 'Not reached' }).Count
     $StillPending = @($Summary | Where-Object { $_.StillNeedsReboot -eq 'True' }).Count
@@ -3024,7 +3355,7 @@ try {
     $BuildOk       = @($Summary | Where-Object { $_.BuildCheck -eq 'OK' }).Count
     $BuildProblems = @($Summary | Where-Object { $_.BuildAttention -eq $true })
 
-    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count
+    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count -or $SccmSkipped.Count -or $LockSkipped.Count
 
     # Per-server timelines (debug log only)
     foreach ($St in $State.Values) {
@@ -3044,6 +3375,8 @@ try {
     Write-Log "  Skipped (no reboot required)   : $Skipped"
     Write-Log "  Skipped (reboot state unknown) : $($SkipUnknown.Count)"
     Write-Log "  Skipped (SQL problem)          : $($SqlSkipped.Count)"
+    Write-Log "  Skipped (SCCM still installing): $($SccmSkipped.Count)"
+    Write-Log "  Skipped (another run on it)    : $($LockSkipped.Count)"
     Write-Log "  Errors before/at reboot        : $Errors"
     Write-Log "  Not reached (run aborted)      : $NotReached"
     Write-Log "  Still flagged pending reboot   : $StillPending"
@@ -3054,7 +3387,13 @@ try {
     # Attention items: console/log ("!!" lines) and the HTML report
     $Attention = New-Object System.Collections.Generic.List[string]
     foreach ($S in $BuildProblems) {
-        $Attention.Add("Build $($S.Server): $($S.VersionAfter) [$($S.OsName)] $($S.BuildCheck)$(if ($S.ExpectedBuild) { ", expected $($S.ExpectedBuild)" })")
+        $Attention.Add("Build $($S.Server): $($S.VersionAfter) [$($S.OsName)] $($S.BuildCheck)$(if ($S.ExpectedBuild) { ", expected $($S.ExpectedBuild)" })$(if ($S.SccmAfter) { " | $($S.SccmAfter)" })")
+    }
+    foreach ($S in $SccmSkipped) {
+        $Attention.Add("SCCM $($S.Server): still installing updates, NOT rebooted$(if ($S.Error) { " - $($S.Error)" } elseif ($S.SccmAfter) { " - $($S.SccmAfter)" })")
+    }
+    foreach ($S in $LockSkipped) {
+        $Attention.Add("$($S.Server): NOT rebooted - $($S.Error)")
     }
     if ($SkipUnknown.Count -gt 0) {
         $Attention.Add("Pending reboot not readable (Remote Registry, WinRM and WMI failed), not rebooted: $(($SkipUnknown | ForEach-Object { $_.Server }) -join ', ')")
@@ -3087,6 +3426,8 @@ try {
         'Skipped - no reboot needed' = @{ N = $Skipped }
         'Skipped - state unknown'    = @{ N = $SkipUnknown.Count; Warn = $true }
         'Skipped - SQL problem'      = @{ N = $SqlSkipped.Count; Warn = $true }
+        'Skipped - SCCM installing'  = @{ N = $SccmSkipped.Count; Warn = $true }
+        'Skipped - other run'        = @{ N = $LockSkipped.Count; Warn = $true }
         'Errors'                     = @{ N = $Errors; Warn = $true }
         'Still pending reboot'       = @{ N = $StillPending }
         'Build OK'                   = @{ N = $BuildOk }

@@ -1,0 +1,99 @@
+# Full-run tests: a temporary copy of Staged-Reboot.ps1 with the stubs of
+# Stubs.ps1 (fake servers, no reboot, no SQL, no mail) runs complete LIVE and
+# dry runs; the tests check the summary report and the log of each run.
+. "$PSScriptRoot\TestKit.ps1"
+
+$Work = New-TestDir 'run'
+$Copy = Join-Path $Work 'Staged-Reboot.ps1'
+$Text = [System.IO.File]::ReadAllText($ScriptUnderTest)
+$Start = "# ==============================================================================`r`n# START"
+if (-not $Text.Contains($Start)) { throw 'START marker not found in the script' }
+$Stubs = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Stubs.ps1'))
+$Text = $Text.Replace($Start, $Stubs + "`r`n" + $Start)
+$Text = $Text.Replace('Import-Module FailoverClusters -ErrorAction Stop', '$null = 1   # TEST')
+$Text = $Text.Replace('(Get-Item -Path WSMan:\localhost\Client\TrustedHosts -ErrorAction Stop).Value', '(throw "TEST: TrustedHosts skipped").Value')
+[System.IO.File]::WriteAllText($Copy, $Text, (New-Object System.Text.UTF8Encoding($true)))
+"@{ DomainSuffix = '.corp.example'; MailSmtpServer = 'smtp.test'; MailFrom = 'from@test.example'; MailTo = 'to@test.example' }" | Set-Content -LiteralPath (Join-Path $Work 'Staged-Reboot.settings.psd1') -Encoding Ascii
+$Csv = Join-Path $Work 'waves.csv'
+@('servername,wave', 'web-01,Wave1_App', 'web-02,Wave2_App', 'sql-01,Wave3_SQL_AG', 'sql-02,Wave3_SQL_AG') | Set-Content -LiteralPath $Csv -Encoding Ascii
+
+# Runs the copy with the given T_* variables. Returns exit code, report rows by server, log text, console text.
+function Invoke-TestRun {
+    param([string]$Name, [hashtable]$Env = @{}, [string]$Extra = '-Live -Force', [scriptblock]$Before)
+    $Out  = Join-Path $Work "out_$Name"
+    $Lock = Join-Path $Work "lock_$Name"
+    $null = New-Item -Path $Out, $Lock -ItemType Directory -Force
+    $Vars = @{ T_LOCKDIR = $Lock; T_MAILFILE = (Join-Path $Work "mail_$Name.json") } + $Env
+    foreach ($K in $Vars.Keys) { Set-Item -Path "Env:$K" -Value $Vars[$K] }
+    if ($Before) { & $Before $Lock }
+    try {
+        $Console = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '$Copy' -CsvPath '$Csv' -OutputDir '$Out' -LogLevel Debug $Extra; exit `$LASTEXITCODE" 2>&1 | Out-String
+        $Code = $LASTEXITCODE
+    } finally {
+        foreach ($K in $Vars.Keys) { Remove-Item -Path "Env:$K" -ErrorAction SilentlyContinue }
+    }
+    $RunDir = Get-ChildItem -LiteralPath $Out -Directory | Select-Object -First 1
+    $Rows = @{}
+    if ($RunDir) { foreach ($R in @(Import-Csv -LiteralPath (Join-Path $RunDir.FullName 'LOCAL_ONLY_real_names\Reboot_Summary_Report.csv'))) { $Rows[($R.Server -split '\.')[0]] = $R } }
+    $Log = if ($RunDir) { [System.IO.File]::ReadAllText((Join-Path $RunDir.FullName 'debug_bundle\run.log')) } else { '' }
+    [System.IO.File]::WriteAllText((Join-Path $Work "console_$Name.txt"), $Console)
+    return [PSCustomObject]@{ Code = $Code; Rows = $Rows; Log = $Log; Console = $Console; LockDir = $Lock; MailFile = $Vars.T_MAILFILE }
+}
+function Get-Actions { param($R) (@('web-01', 'web-02', 'sql-01', 'sql-02') | ForEach-Object { "$_=$($R.Rows[$_].Action)" }) -join ', ' }
+
+Write-Host '=== Normal LIVE run'
+$R = Invoke-TestRun 'basic'
+Assert-That ($R.Code -eq 0) 'exit code 0' "exit $($R.Code)"
+Assert-That (@($R.Rows.Values | Where-Object { $_.Status -eq 'Rebooted' }).Count -eq 4) 'all 4 servers Rebooted' (Get-Actions $R)
+Assert-That (@(Get-ChildItem -LiteralPath $R.LockDir -File).Count -eq 0) 'run markers removed at the end'
+Assert-That ($R.Log -notmatch 'web-01|sql-01|corp\.example') 'debug log has no real names'
+
+Write-Host '=== Dry run'
+$R = Invoke-TestRun 'dryrun' -Extra ''
+Assert-That (@($R.Rows.Values | Where-Object { $_.Action -eq 'DryRun (simulated)' }).Count -eq 4) 'all 4 simulated' (Get-Actions $R)
+Assert-That ($R.Log -match 'lock\.taken' -eq $false -and @(Get-ChildItem -LiteralPath $R.LockDir -File).Count -eq 0) 'no run markers written'
+
+Write-Host '=== SQL error before any change'
+$R = Invoke-TestRun 'sql-untouched' @{ T_SQL = 'untouched' }
+Assert-That ($R.Rows['sql-01'].Action -eq 'Skipped (SQL error)' -and $R.Rows['sql-02'].Action -eq 'Skipped (SQL error)') 'both SQL nodes skipped' (Get-Actions $R)
+Assert-That ($R.Rows['web-01'].Status -eq 'Rebooted' -and $R.Rows['web-02'].Status -eq 'Rebooted') 'other waves still rebooted'
+Assert-That ($R.Code -eq 3) 'exit code 3 (attention)' "exit $($R.Code)"
+
+Write-Host '=== SQL error after a change'
+$R = Invoke-TestRun 'sql-touched' @{ T_SQL = 'touched' }
+Assert-That ($R.Rows['sql-01'].Action -eq 'Error' -and $R.Rows['sql-02'].Action -eq 'Skipped (SQL_AG stopped)') 'node with the error = Error, next SQL node not touched' (Get-Actions $R)
+
+Write-Host '=== SCCM installing, done before the end of the run'
+$R = Invoke-TestRun 'sccm-late' @{ T_SCCMBUSY = 'web-01' }
+Assert-That ($R.Log -match 'web-01|SRV-\d+' -and $R.Console -match 'DEFERRED') 'server deferred in its wave'
+Assert-That ($R.Rows['web-01'].Status -eq 'Rebooted') 'rebooted after the last wave' (Get-Actions $R)
+Assert-That ($R.Code -eq 0) 'exit code 0' "exit $($R.Code)"
+
+Write-Host '=== SCCM still installing after the wait'
+$R = Invoke-TestRun 'sccm-never' @{ T_SCCMBUSY = 'web-01'; T_SCCMNEVER = '1' }
+Assert-That ($R.Rows['web-01'].Action -eq 'Skipped (SCCM busy)' -and $R.Rows['web-01'].Status -ne 'Rebooted') 'skipped, not rebooted' (Get-Actions $R)
+Assert-That ($R.Rows['web-02'].Status -eq 'Rebooted') 'the rest is rebooted'
+Assert-That ($R.Code -eq 3 -and $R.Console -match 'SCCM .*still installing updates') 'ATTENTION with the SCCM reason' "exit $($R.Code)"
+
+Write-Host '=== Another run holds a server'
+$R = Invoke-TestRun 'lock' -Before { param($Dir) "RunId=OTHER-RUN`r`nHost=OTHERHOST`r`nUser=DOM\other" | Set-Content -LiteralPath (Join-Path $Dir 'web-02.corp.example.lock') -Encoding Ascii }
+Assert-That ($R.Rows['web-02'].Action -eq 'Skipped (locked by another run)') 'that server skipped' (Get-Actions $R)
+Assert-That ($R.Rows['web-01'].Status -eq 'Rebooted') 'the other servers rebooted'
+$Left = @(Get-ChildItem -LiteralPath $R.LockDir -File | ForEach-Object { $_.Name })
+Assert-That ($Left.Count -eq 1 -and $Left[0] -eq 'web-02.corp.example.lock') "only the other run's marker is left" ($Left -join ', ')
+Assert-That ($R.Log -notmatch 'OTHERHOST|DOM\\other') "other run's host and account not in the debug log"
+
+Write-Host '=== Server answers late after the reboot (second restart)'
+$R = Invoke-TestRun 'late-boot' @{ T_FLAKY = 'web-02' }
+Assert-That ($R.Rows['web-02'].Status -eq 'Rebooted') 'reported Rebooted, not Unreachable' (Get-Actions $R)
+Assert-That ($R.Log -match 'Booted again after the confirmed reboot') 'second boot noted'
+
+Write-Host '=== -Debug mails the debug files'
+$R = Invoke-TestRun 'debug-mail' -Extra '-Live -Force -Debug'
+$Mail = if (Test-Path -LiteralPath $R.MailFile) { Get-Content -LiteralPath $R.MailFile -Raw | ConvertFrom-Json } else { $null }
+Assert-That ($null -ne $Mail) 'mail sent' ($R.Console -split "`n" | Where-Object { $_ -match 'Debug:' } | Out-String)
+Assert-That ($Mail -and @($Mail.Attachments) -contains 'run.log' -and @($Mail.Attachments) -contains 'summary_report.html' -and -not (@($Mail.Attachments) -match '\.zip$')) 'each bundle file attached, no zip' "$($Mail.Attachments -join ', ')"
+Assert-That ($Mail -and $Mail.Subject -notmatch 'web-|sql-|corp\.example') 'subject without real names' $Mail.Subject
+
+if ($global:TestResults.Failed -eq 0) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }
+else { Write-Host "  Test files kept for review: $Work" -ForegroundColor Yellow }

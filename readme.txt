@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.12.0
+ Staged-Reboot.ps1  -  version 2.13.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -12,6 +12,7 @@ CONTENTS
   4.  The CSV file
   5.  Parameters
   6.  How to run it
+  6a. Running as a gMSA (scheduled task, no stored password)
   7.  What happens in each wave type
   7a. Build check - is the latest update installed?
   8.  Safety features
@@ -67,6 +68,19 @@ reboots every server in the CSV.
                              them every month. Left unchanged, every server
                              is reported BEHIND.
   Update-ExpectedBuilds.ps1  Writes expected_builds.csv from SCCM (7a).
+  Install-StagedRebootTask.ps1
+                             Sets up a gMSA and a scheduled task that runs
+                             the script as that account (section 6a).
+  Staged-Reboot.settings.example.psd1
+                             Example of the LOCAL settings file (domain,
+                             mail for -Debug). Copy it to
+                             Staged-Reboot.settings.psd1 - not in git.
+  tests\                     Tests (no server needed):
+                               powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-Tests.ps1
+                             Run them after every change; exit code 0 =
+                             all passed. Unit.Tests.ps1 tests single
+                             functions, Run.Tests.ps1 runs the whole script
+                             against fake servers (Stubs.ps1).
   readme.txt                 This file.
 
 Full built-in help:
@@ -268,6 +282,21 @@ the top shows every wave in run order with its servers.
                                  (asks for the password). See section 3.
   -SqlCredentialFile <path>      The same from an Export-Clixml file
                                  (scheduled runs). See section 3.
+  -Debug                         At the end, mail the debug bundle files
+                                 (run.log, events.jsonl, summary_report.csv
+                                 and .html, sanitizer_check.txt) as separate
+                                 attachments, no zip - only when the leak
+                                 check is CLEAN. Mail settings in the LOCAL
+                                 file Staged-Reboot.settings.psd1:
+                                   MailSmtpServer = 'relay.corp.example'
+                                   MailFrom       = 'staged-reboot@corp.example'
+                                   MailTo         = 'you@example.com'
+                                   MailPort       = 25       (optional)
+                                   MailUseSsl     = $false   (optional)
+                                 Missing settings or a failed send: a line
+                                 on the console, the run is not affected.
+                                 Over 20 MB in all: the biggest files stay
+                                 out (named in the mail).
 
 Fixed inside the script
   60 s wait after the reboot command before the first check, a check every
@@ -307,11 +336,51 @@ Open PowerShell as administrator on the admin host.
 
    Run the task as the admin account, "Run whether user is logged on or
    not", "Run with highest privileges". Without -Force an unattended live
-   run stops immediately (exit code 1).
+   run stops immediately (exit code 1). Better: a gMSA, section 6a.
 
 The console shows real server names while it runs. Do not close the window
 during a live run: a node that is drained or paused at that moment stays
 that way (see section 12).
+
+
+------------------------------------------------------------------------------
+6a. RUNNING AS A gMSA (SCHEDULED TASK, NO STORED PASSWORD)
+------------------------------------------------------------------------------
+A group managed service account (gMSA) is an AD account whose password
+Windows creates and changes by itself; only the hosts you name can use it.
+Nobody knows or stores the password. A gMSA cannot log on interactively,
+so the script runs as a scheduled task under it, started by hand.
+
+Once per domain (a domain admin), if the domain has no KDS root key yet:
+     Add-KdsRootKey -EffectiveImmediately
+  then wait about 10 hours (replication) before creating the gMSA.
+
+On the admin host (elevated PowerShell, RSAT-AD-PowerShell installed):
+     C:\Scripts\stage-reboot\Install-StagedRebootTask.ps1 -GmsaName gmsa-reboot -CreateGmsa -TaskName 'Staged-Reboot mdev LIVE' -CsvPath C:\Scripts\stage-reboot\mdev_waves.csv -ScriptArguments '-Live -Force -Debug' -WhatIf
+  Remove -WhatIf to do it. It creates the gMSA (allowed on this host
+  only), installs it, gives it "Log on as a batch job" here, folder rights
+  (Modify on C:\Scripts\stage-reboot) and registers the task (no trigger).
+  One task per CSV/mode; for more tasks leave out -CreateGmsa.
+
+Rights the gMSA needs on the SERVERS (set by you or the AD/SQL teams):
+  * Local Administrators on every server in the CSV (admin shares,
+    shutdown, registry/WinRM/WMI, SCCM client, cluster). Best: add
+    DOMAIN\gmsa-reboot$ to the AD group that already gives that.
+  * SQL_AG waves, on EVERY replica:
+        CREATE LOGIN [DOMAIN\gmsa-reboot$] FROM WINDOWS;
+        GRANT VIEW SERVER STATE TO [DOMAIN\gmsa-reboot$];
+        GRANT VIEW ANY DEFINITION TO [DOMAIN\gmsa-reboot$];
+        GRANT ALTER ANY AVAILABILITY GROUP TO [DOMAIN\gmsa-reboot$];
+    With a gMSA, -SqlCredential / -SqlCredentialFile are not needed.
+  * -Debug: the mail relay must accept mail from the admin host.
+
+Start and follow a run:
+     Start-ScheduledTask -TaskName 'Staged-Reboot mdev LIVE'
+     Get-ChildItem C:\Scripts\stage-reboot\task_*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Wait
+     (Get-ScheduledTaskInfo -TaskName 'Staged-Reboot mdev LIVE').LastTaskResult
+  The task_*.log transcript has the console output (real names, stays on
+  the admin host). LastTaskResult is the exit code (section 10). The task
+  runs one instance at a time and stops after 12 hours.
 
 
 ------------------------------------------------------------------------------
@@ -494,6 +563,22 @@ servers really moved to a new build in this run.
     and no node may be paused or draining (= something else is working on
     the cluster). Otherwise the affected servers are skipped (not
     rebooted, "Skipped (SQL cluster check)"); the rest of the run goes on.
+  * Run lock: one run per server at a time. At the end of the pre-check a
+    LIVE run writes a marker C:\ProgramData\Staged-Reboot\run.lock on every
+    server it reaches (run id, admin host, account), refreshes it before
+    every wave and removes it at the end - also after an error or Ctrl+C.
+    Another run (second window, other admin host) skips a server with a
+    fresh marker of a different run: "Skipped (locked by another run)",
+    ATTENTION. A marker not refreshed for 6 hours belongs to a run that
+    died and is taken over (WARN). A dry run only reads markers.
+  * SCCM install check: right before a server's reboot the script asks its
+    SCCM client (root\ccm\ClientSDK, over WMI/DCOM or WinRM) whether an
+    update is being downloaded, installed or verified. If so the server is
+    NOT rebooted in its wave ("Deferred (SCCM busy)"). After the last wave
+    the script waits up to 30 min for SCCM on those servers, then reboots
+    them with their own wave's rules (F5 drain, SQL failover). Still busy
+    after 30 min: "Skipped (SCCM busy)", ATTENTION. No SCCM client or the
+    client not readable: the reboot goes on as before (logged).
   * Dry run unless -Live is given. A live run asks you to type REBOOT in
     capitals; anything else aborts. -Force is required when unattended.
   * The plan (waves and servers, in run order) is shown before anything
@@ -601,6 +686,9 @@ What the debug log records
                                required) | Skipped (reboot state unknown) |
                                Skipped (SQL error) | Skipped (SQL_AG
                                stopped) | Skipped (SQL cluster check) |
+                               Skipped (SCCM busy) | Deferred (SCCM busy)
+                               (the run ended before the second try) |
+                               Skipped (locked by another run) |
                                Error | Not reached (run aborted before this
                                server) | DryRun (simulated)
   F5State                      InPool | DRAINED | NoHealthFile | Unknown
@@ -622,6 +710,12 @@ What the debug log records
   SecondsObservedDown          first failed check -> answering again
   FailoverSeconds, ClusterPauseSeconds, ClusterRejoinSeconds,
   AgResyncSeconds              SQL_AG step durations
+  SccmBefore, SccmAfter        SCCM client at the pre-check / post-check:
+                               missing updates with their state (e.g.
+                               KB5001 Installing 45%, KB5002 Error
+                               0x80240017, WaitServiceWindow), SCCM reboot
+                               pending, "no SCCM client". A BEHIND build
+                               shows SccmAfter in the ATTENTION list.
   Error                        error text, if any
 
 
@@ -677,6 +771,18 @@ Server "Skipped (reboot state unknown)"
     Get-CimInstance Win32_OperatingSystem -CimSession (New-CimSession <server> -SessionOption (New-CimSessionOption -Protocol Dcom))
   Or use -RebootAll for that run.
 
+Server "Skipped (locked by another run)"
+  The Error column names the other run (run id, admin host, account). If
+  that run is really still going, wait for it. If it is not (the window
+  was closed, the host was rebooted), delete the marker by hand:
+    Remove-Item \\<server>\C$\ProgramData\Staged-Reboot\run.lock
+  (Without that it expires 6 hours after its last refresh.)
+
+Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
+  SCCM was still installing an update on it. Check Software Center on
+  the server (or SccmAfter in the report); when the install is done, run
+  the script again - the server still has its pending reboot.
+
 
 ------------------------------------------------------------------------------
 13. KNOWN LIMITATIONS
@@ -708,6 +814,16 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.13.0 Run lock: a marker on each server (C:\ProgramData\Staged-Reboot\
+         run.lock) keeps two runs off the same server; stale after 6 h.
+         SCCM install check: a server whose SCCM client is still
+         installing is deferred to after the last wave (waits up to 30
+         min), else skipped; the SCCM state is in the report (SccmBefore,
+         SccmAfter) and explains BEHIND builds. -Debug mails the debug
+         files (no zip, only when the leak check is CLEAN) to the address
+         in the local settings file. Install-StagedRebootTask.ps1: gMSA +
+         scheduled task, no stored password. tests\: unit and full-run
+         tests (tests\Invoke-Tests.ps1).
   2.12.0 SQL port check: before each SQL connection the script checks
          that the SQL TCP port (1433, or the port in "host,port") answers
          within 3 s. If not, the node fails at once with "SQL port check:

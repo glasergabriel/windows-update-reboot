@@ -1,0 +1,65 @@
+# ==============================================================================
+# TEST STUBS - Run.Tests.ps1 inserts this file into a temporary copy of
+# Staged-Reboot.ps1, right before "# START" (after all real functions, so the
+# stubs replace them). Nothing here touches a real server. Scenario switches
+# come from environment variables (T_*), set by Run.Tests.ps1.
+# ==============================================================================
+$PollIntervalSeconds  = 1
+$PostCheckWaitMinutes = 1
+$SccmPollSeconds      = 1
+$SccmBusyWaitMinutes  = 0.05
+$SccmCalls            = @{}
+$FlakyCalls           = 0
+
+function Get-LockPath { param([string]$Server) Join-Path $env:T_LOCKDIR "$Server.lock" }
+
+function Get-ServerStatus {
+    param([string]$ComputerName, [string]$DiagLevel = 'DEBUG', [switch]$BootOnly)
+    $St   = $State[$ComputerName]
+    $Boot = (Get-Date).AddDays(-4)
+    if ($Ctx.Stage -eq 'STAGE3' -and $St.RebootIssued) {
+        $Boot = $St.IssuedAt.AddSeconds(5)
+        if ($env:T_FLAKY -and $ComputerName -like "$($env:T_FLAKY)*") {
+            $script:FlakyCalls++
+            if ($env:T_NEVER -or $script:FlakyCalls -le 2) { throw 'Port 445 unreachable (timeout 2000 ms)' }
+            $Boot = (Get-Date).AddMinutes(2)   # booted a second time, after the confirmed reboot
+        }
+    }
+    $Need = $Ctx.Stage -ne 'STAGE3'
+    [PSCustomObject]@{ Online = $true; NeedsReboot = $Need; PendingReasons = $(if ($Need) { 'RebootPending' } else { '' })
+        BuildVer = '10.0.26100.33822'; OsBuild = 26100; OsUbr = 33822; OsName = 'Windows Server 2025 Standard (24H2)'; BuildSource = 'Registry'
+        BootTime = $Boot; BootSource = 'Event6005'; LastBoot = $Boot.ToString('yyyy-MM-dd HH:mm:ss'); Uptime = '0d 0h 1m' }
+}
+function Wait-ServersRebooted { param($Targets, $TimeoutMinutes)
+    foreach ($K in @($Targets.Keys)) { $Targets[$K].Verified = $true; $Targets[$K].Timing['BootTimeAfter'] = $Targets[$K].IssuedAt.AddSeconds(5) }
+    Write-Log "TEST: waited for $(@($Targets.Keys) -join ', ')" 'WARN' }
+function Invoke-RemoteReboot { param($Server) Write-Log "TEST: REBOOT $Server" 'WARN' }
+function Write-RebootEvents { }
+function Get-DnsSummary { [ordered]@{ ok = $true; ipv4_count = 1; ipv6_count = 0; ms = 1 } }
+
+function Get-SccmUpdateState { param([string]$Server, [string]$Level = 'DEBUG')
+    $script:SccmCalls[$Server] = 1 + [int]$script:SccmCalls[$Server]
+    # Busy from the wave check (call 2) on; done at call 3 unless T_SCCMNEVER
+    $Busy = $env:T_SCCMBUSY -and $Server -like "$($env:T_SCCMBUSY)*" -and $Ctx.Stage -eq 'STAGE2' -and ($env:T_SCCMNEVER -or $script:SccmCalls[$Server] -le 2)
+    if ($Busy) { return [PSCustomObject]@{ State = 'Busy'; Text = 'SCCM: KB5001 Installing 50%'; Updates = @() } }
+    return [PSCustomObject]@{ State = 'Ready'; Text = 'SCCM: no missing updates'; Updates = @() }
+}
+
+function Get-ClusterNode { param($Name, $Cluster, $ErrorAction)
+    $Nodes = @([pscustomobject]@{ Name = 'SQL-01'; State = 'Up'; DrainStatus = 'NotInitiated' }, [pscustomobject]@{ Name = 'SQL-02'; State = 'Up'; DrainStatus = 'NotInitiated' })
+    if ($Name) { $Nodes = @($Nodes | Where-Object { $_.Name -eq $Name }) }
+    $Nodes }
+function Get-SqlAgSummary { param($Instance)
+    if ($env:T_SQL) { return [PSCustomObject]@{ Text = 'SQL ERROR: TEST pre-check'; AllHealthy = $false } }
+    [PSCustomObject]@{ Text = 'AG TEST HEALTHY'; AllHealthy = $true } }
+function Write-SqlNodeDiagnostics { }
+function Enter-SqlMaintenance { param($Server, $St)
+    Write-Log "TEST: Enter-SqlMaintenance $Server (mode $env:T_SQL)" 'WARN'
+    if ($env:T_SQL -eq 'untouched') { throw 'TEST: TCP to SQL did not answer' }
+    if ($env:T_SQL -eq 'touched' -and $Server -like 'sql-01*') { $St.SqlTouched = $true; $St.SqlPaused = $true; throw 'TEST: pause failed after failover' } }
+function Exit-SqlMaintenance { param($Server, $St) Write-Log "TEST: Exit-SqlMaintenance $Server ok" 'WARN' }
+function Resume-SqlClusterNode { param($Server, $St) $St.SqlPaused = $false; Write-Log "TEST: resumed $Server" 'WARN' }
+
+function Send-MailMessage { param($SmtpServer, $Port, $From, $To, $Subject, $Body, $Attachments, [switch]$UseSsl, $ErrorAction)
+    [PSCustomObject]@{ To = $To; Subject = $Subject; Attachments = @($Attachments | ForEach-Object { Split-Path -Path $_ -Leaf }) } | ConvertTo-Json | Set-Content -LiteralPath $env:T_MAILFILE }
+
