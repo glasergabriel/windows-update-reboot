@@ -9,3 +9,5 @@ Logs/
 
 # Saved SQL credentials (DPAPI encrypted, but never commit them)
 *.cred
+# Local settings (real AD domain) - never commit
+Staged-Reboot.settings.psd1

@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.9.2
+ Staged-Reboot.ps1  -  version 2.9.3
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -177,7 +177,7 @@ Example (msite_waves.example.csv):
 
 Columns
   servername   REQUIRED. Short name (app-01): the domain suffix is added
-               (app-01.msite.ad.mehes.gov.il). A full name (FQDN) or an IP
+               (app-01.corp.example). A full name (FQDN) or an IP
                address is used as written. SQL_AG servers must be names,
                not IPs.
   wave         REQUIRED. The group the server belongs to. The name also
@@ -235,8 +235,16 @@ the top shows every wave in run order with its servers.
                                            full error details
                                    Trace - + every poll, every SQL query
                                            and result row
-  -DomainSuffix <suffix>         Added to short names.
-                                 Default .msite.ad.mehes.gov.il
+  -DomainSuffix <suffix>         AD DNS domain, added to short names and
+                                 masked as <domain> in the debug bundle.
+                                 Default: DomainSuffix from the LOCAL file
+                                 Staged-Reboot.settings.psd1 next to the
+                                 script (not in git - this repository is
+                                 public). Create it once per admin host:
+                                   @{ DomainSuffix = '.corp.example' }
+                                 (copy Staged-Reboot.settings.example.psd1).
+                                 Without either: names are used as written
+                                 and the domain is not masked (WARN).
   -OutputDir <folder>            Where run folders and zips go.
                                  Default C:\Scripts\stage-reboot
   -F5HealthRelPath <path>        Health file path under \\server\.
@@ -675,6 +683,9 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.9.3  The -DomainSuffix default is no longer in the script: it comes
+         from the local file Staged-Reboot.settings.psd1 next to the script
+         (not in git). Without it, a WARN at the start.
   2.9.2  A LIVE run stops before the first wave when a SQL_AG node that
          needs a reboot could not be reached over SQL in the pre-check
          (WARN in a dry run). Before, the run rebooted the waves ahead of

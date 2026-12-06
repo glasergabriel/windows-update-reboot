@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.9.2   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.9.3   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -96,6 +96,16 @@
     that memory is zeroed right after. After one rejected logon the account
     is not tried again in the run, so a wrong password cannot lock it out.
 
+.PARAMETER DomainSuffix
+    AD DNS domain added to short server names in the CSV (app-01 ->
+    app-01.corp.example). Also masked as <domain> in the debug bundle.
+    When left out, it is read from Staged-Reboot.settings.psd1 in the
+    script's own folder - a LOCAL file, not in git (the repository is
+    public), e.g.:
+        @{ DomainSuffix = '.corp.example' }
+    See Staged-Reboot.settings.example.psd1. With neither, short names are
+    used as they are and the domain is not masked (WARN at the start).
+
 .PARAMETER LogLevel
     Detail written to the debug bundle (the console always shows Info):
       Info  - same lines as the console
@@ -154,7 +164,7 @@ param(
     [switch]$RebootAll,
     [switch]$Force,
 
-    [string]$DomainSuffix = '.msite.ad.mehes.gov.il',              # leading dot optional
+    [string]$DomainSuffix,                                         # default: Staged-Reboot.settings.psd1 (leading dot optional)
     [string]$OutputDir = 'C:\Scripts\stage-reboot',
     [string]$F5HealthRelPath = 'C$\inetpub\wwwroot\health.txt',   # path under \\<server>\
 
@@ -222,12 +232,27 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.9.2'
+$ScriptVersion = '2.9.3'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
 $ForceRebootAll = [bool]$RebootAll     # no -RebootAll = only servers flagged as pending reboot
-$DomainSuffix   = $DomainSuffix.Trim()
+# -DomainSuffix not given: take it from the local settings file next to the
+# script (kept out of git - the repository is public)
+$SettingsPath       = Join-Path $PSScriptRoot 'Staged-Reboot.settings.psd1'
+$DomainSuffixSource = 'parameter'
+if (-not $PSBoundParameters.ContainsKey('DomainSuffix')) {
+    $DomainSuffixSource = 'none'
+    if (Test-Path -LiteralPath $SettingsPath -PathType Leaf) {
+        try { $LocalSettings = Import-PowerShellDataFile -LiteralPath $SettingsPath -ErrorAction Stop }
+        catch {
+            Write-Host "Settings file $SettingsPath could not be read: $($_.Exception.Message) Nothing was changed." -ForegroundColor Red
+            exit 1
+        }
+        if ($LocalSettings.DomainSuffix) { $DomainSuffix = [string]$LocalSettings.DomainSuffix; $DomainSuffixSource = 'settings file' }
+    }
+}
+$DomainSuffix   = "$DomainSuffix".Trim()
 if ($DomainSuffix -and -not $DomainSuffix.StartsWith('.')) { $DomainSuffix = ".$DomainSuffix" }
 $DomainCore     = $DomainSuffix.TrimStart('.')
 
@@ -2398,7 +2423,7 @@ try {
     Write-Log "Run $RunId environment" 'DEBUG' -Code 'run.environment' -Data (Get-RunEnvironment)
     Write-Log "Parameters and settings" 'DEBUG' -Code 'run.parameters' -Data ([ordered]@{
         CsvPath = $CsvPath; Live = [bool]$Live; RebootAll = [bool]$RebootAll; Force = [bool]$Force
-        DomainSuffix = $DomainSuffix; OutputDir = $OutputDir; F5HealthRelPath = $F5HealthRelPath
+        DomainSuffix = $DomainSuffix; DomainSuffixSource = $DomainSuffixSource; OutputDir = $OutputDir; F5HealthRelPath = $F5HealthRelPath
         RebootTimeoutMinutes = $RebootTimeoutMinutes; F5DrainSeconds = $F5DrainSeconds
         F5MonitorSettleSeconds = $F5MonitorSettleSeconds; SqlSyncTimeoutMinutes = $SqlSyncTimeoutMinutes
         ExpectedBuildsPath = $ExpectedBuildsPath
@@ -2406,6 +2431,10 @@ try {
         ClockSkewToleranceMinutes = $ClockSkewToleranceMinutes; ShutdownReason = $ShutdownReason
         BoundParameters = @($PSBoundParameters.Keys)
     })
+
+    if ($DomainSuffixSource -eq 'none') {
+        Write-Log "No -DomainSuffix and no DomainSuffix in $SettingsPath`: short names in the CSV are used as they are, and the AD domain is NOT masked in the debug bundle. Create that file (see Staged-Reboot.settings.example.psd1)." 'WARN' -Code 'run.domainsuffix.none'
+    }
 
     # --- Import CSV & build ordered target list ---
     $Ctx.Stage = 'CSV'
