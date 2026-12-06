@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.9.3
+ Staged-Reboot.ps1  -  version 2.10.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -348,9 +348,21 @@ SQL_AG wave (one at a time)
   6. Resume the node WITHOUT failback (roles stay where they are now).
   7. Wait until every AG on the node is HEALTHY again
      (SqlSyncTimeoutMinutes), then the next node.
-  ANY problem in a SQL_AG wave stops the whole run, so a second SQL node is
-  never touched while something is degraded. If the failure happens before
-  the reboot, the node is resumed automatically.
+  A SQL problem does NOT stop the whole run - the other waves continue:
+  * Error BEFORE anything was changed on the node (SQL not reachable,
+    an AG not HEALTHY, no failover target, another cluster node not Up):
+    the node is skipped, "Skipped (SQL error)", NOT rebooted. The next
+    node is tried normally.
+  * Error AFTER a change (an AG was failed over, the node was paused or
+    rebooted, or the AGs did not become HEALTHY after the reboot): no
+    further SQL_AG node is touched in this run ("Skipped (SQL_AG
+    stopped)"), so a second SQL node is never touched while something is
+    degraded. The non-SQL_AG waves still run. A node paused before the
+    reboot is resumed automatically.
+  Skipped SQL nodes are listed under ATTENTION REQUIRED (exit code 3).
+  Still a full stop: a node that does not come back from its reboot
+  (timeout), and the SQL cluster check before any reboot (a cluster node
+  in a non-SQL_AG wave, or a node paused/draining).
   The primaries are NOT moved back at the end. After the wave the AGs run
   on the nodes they were failed over to (see section 12 to move them).
 
@@ -576,6 +588,8 @@ What the debug log records
                                Online (not rebooted)
   Action                       Reboot issued / Rebooted | Skipped (no reboot
                                required) | Skipped (reboot state unknown) |
+                               Skipped (SQL error) | Skipped (SQL_AG
+                               stopped) |
                                Error | Not reached (run aborted before this
                                server) | DryRun (simulated)
   F5State                      InPool | DRAINED | NoHealthFile | Unknown
@@ -683,6 +697,13 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.10.0 A SQL error no longer stops the run: the SQL_AG node is skipped
+         ("Skipped (SQL error)", not rebooted) and the other waves go on.
+         After an error that came AFTER a change on a SQL node (failover,
+         pause, reboot), all further SQL_AG nodes are skipped ("Skipped
+         (SQL_AG stopped)"), the other waves still run. The 2.9.2 stop
+         before the first wave is now only a WARN. Skipped SQL nodes are
+         ATTENTION REQUIRED and listed by name.
   2.9.3  The -DomainSuffix default is no longer in the script: it comes
          from the local file Staged-Reboot.settings.psd1 next to the script
          (not in git). Without it, a WARN at the start.

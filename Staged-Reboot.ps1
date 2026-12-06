@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.9.3   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.10.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -17,7 +17,9 @@
       * ...SQL_AG...    - one node at a time: AG health gate, fail over AGs
                           this node is primary for, pause + drain the cluster
                           node, reboot, resume the node, wait until every AG
-                          is HEALTHY again before the next node.
+                          is HEALTHY again before the next node. A SQL error
+                          skips the node (or, after a change on it, all
+                          further SQL_AG nodes); the other waves still run.
 
     Output of every run (<RunId> = yyyy-MM-dd_HHmmss, <Mode> = DRYRUN or LIVE,
     <Csv> = CSV file name without .csv):
@@ -206,8 +208,11 @@ param(
 #              GROUP ... FAILOVER on a synchronized secondary) -> pause +
 #              drain the cluster node -> reboot -> confirm reboot -> resume
 #              the cluster node (no failback) -> wait until all AGs HEALTHY
-#              -> next node. Any SQL problem aborts the run so no second
-#              SQL node is touched while something is degraded.
+#              -> next node. A SQL error before anything was changed on a
+#              node skips that node; an error after a change (failover, pause,
+#              reboot) stops all further SQL_AG work in the run, so no second
+#              SQL node is touched while something is degraded. The other
+#              (non-SQL_AG) waves continue in both cases.
 # - Stage 3: Post-Check & CSV report (always runs, even if Stage 2 aborted)
 #            + build check: OS build (CurrentBuild.UBR) of every server vs the
 #              expected builds file (-ExpectedBuildsPath) or, without it, the
@@ -232,7 +237,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.9.3'
+$ScriptVersion = '2.10.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -267,6 +272,7 @@ $SqlWaveTag                = '*SQL_AG*'
 $ClusterModuleOk           = $false    # set after the CSV is loaded, only if SQL_AG waves exist
 $SqlIdentity               = $null     # network-only logon of -SqlCredential (Initialize-SqlCredential)
 $SqlCredBlocked            = $null     # set after the SQL account was rejected once (no more tries)
+$SqlStopReason             = $null     # set when a SQL_AG node failed AFTER a change: no further SQL_AG node is touched
 $ClusterLayoutProblems     = @()       # Test-SqlClusterLayout results (end of Stage 1)
 $RunCompleted              = $false
 $ExitCode                  = 0
@@ -1838,7 +1844,8 @@ function Resume-SqlClusterNode {
 }
 
 # Before the reboot: health gate -> fail over AGs this node is primary for ->
-# pause + drain the cluster node. Any problem throws (the caller aborts the run).
+# pause + drain the cluster node. Any problem throws (the caller skips the node,
+# or - when something was already changed - stops all further SQL_AG work).
 function Enter-SqlMaintenance {
     param([string]$Server, $St)
     $Tag = "[SQL][$Server]"
@@ -1916,6 +1923,7 @@ function Enter-SqlMaintenance {
         Add-Timeline $St 'sql.failover.start' "AG $AgName -> $Target"
         $AgSw = New-Stopwatch
         $Escaped = $AgName.Replace(']', ']]')
+        $St.SqlTouched = $true    # from here on, an error leaves the cluster in a changed state
         Invoke-SqlQuery -Name 'ag-failover' -Instance $Target -Query "ALTER AVAILABILITY GROUP [$Escaped] FAILOVER;" -TimeoutSeconds 600 -NonQuery
         $AlterMs = $AgSw.ElapsedMilliseconds
 
@@ -2076,6 +2084,12 @@ function Invoke-Wave {
         $St = $State[$Server]
         $Drained = $false
 
+        if ($IsSql -and $script:SqlStopReason) {
+            $St.Action = 'Skipped (SQL_AG stopped)'
+            Write-Log "[SQL][$Server] SKIPPED - SQL_AG maintenance was stopped earlier in this run ($script:SqlStopReason). Nothing was changed on this node." 'WARN' -Code 'sql.skip.stopped'
+            continue
+        }
+
         try {
             $Info = Get-ServerStatus -ComputerName $Server
             if (-not ($ForceRebootAll -or $Info.NeedsReboot -eq $true)) {
@@ -2107,6 +2121,8 @@ function Invoke-Wave {
                 Add-Timeline $St 'reboot.issued' "previous boot $(Format-Time $Info.BootTime)"
             }
         } catch {
+            # Read before the recovery below resets SqlPaused
+            $SqlChanged = $St.SqlTouched -or $St.SqlPaused -or $St.RebootIssued
             $St.Action = 'Error'
             $St.Error  = $_.Exception.Message
             Write-LogError "[Reboot][$Server] ERROR: $($_.Exception.Message)" $_ 'ERROR' 'server.error'
@@ -2119,7 +2135,14 @@ function Invoke-Wave {
                 catch { Write-LogError "[SQL][$Server] FAILED to resume cluster node: $($_.Exception.Message). NODE IS STILL PAUSED." $_ }
             }
             if ($IsSql) {
-                throw "Aborting: SQL node $Server could not be taken through maintenance safely ($($St.Error)). No further nodes touched."
+                # A SQL error does not stop the run: the other waves continue.
+                if ($SqlChanged) {
+                    $script:SqlStopReason = "$Server`: $($St.Error)"
+                    Write-Log "[SQL][$Server] The error came after a change on this node (AG failover or cluster pause). No further SQL_AG node is touched in this run; the other waves continue." 'ERROR' -Code 'sql.stopped'
+                } else {
+                    $St.Action = 'Skipped (SQL error)'
+                    Write-Log "[SQL][$Server] SKIPPED - nothing was changed on this node. The run continues with the next server." 'WARN' -Code 'sql.skip'
+                }
             }
             continue
         }
@@ -2140,8 +2163,10 @@ function Invoke-Wave {
             if ($IsSql) {
                 try { Exit-SqlMaintenance -Server $Server -St $St }
                 catch {
+                    $St.Error = $_.Exception.Message
                     Write-LogError "[SQL][$Server] $($_.Exception.Message)" $_
-                    throw "Aborting: $Server rebooted but SQL/cluster did not return to healthy; not touching further nodes."
+                    $script:SqlStopReason = "$Server rebooted but SQL/cluster did not return to healthy: $($_.Exception.Message)"
+                    Write-Log "[SQL][$Server] No further SQL_AG node is touched in this run; the other waves continue." 'ERROR' -Code 'sql.stopped'
                 }
             }
             if ($Drained) {
@@ -2321,7 +2346,7 @@ function Write-HtmlReport {
         & $Add "<tr class=wave><td colspan=$($Cols.Count)>$WaveNo. $(& $Enc $W) <span class=small>($($Members.Count) server$(if ($Members.Count -ne 1) { 's' }))</span>$Tag</td></tr>`n"
         foreach ($Server in $Members) {
             $R   = $ByServer[$Server]
-            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in @('Error', 'Skipped (reboot state unknown)', 'Not reached')) -or
+            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in @('Error', 'Skipped (reboot state unknown)', 'Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Not reached')) -or
                    $R.BuildAttention -or $R.SqlAttention -or ($R.F5State -eq 'DRAINED')
             $RowClass = if ($Bad) { 'bad' } elseif ($R.Status -eq 'Rebooted') { 'good' } else { '' }
             $CheckClass = if ($R.BuildCheck -eq 'OK') { 'ok' } elseif ($R.BuildAttention) { 'badt' } else { 'warnt' }
@@ -2489,6 +2514,7 @@ try {
             SqlInstance  = $SqlInstance
             SqlAgs       = @()
             SqlPaused    = $false
+            SqlTouched   = $false   # an AG was failed over from this node
             Timing       = [ordered]@{}
             Timeline     = New-Object System.Collections.Generic.List[object]
             LastPoll     = ''
@@ -2698,19 +2724,14 @@ try {
     if ($ClusterLayoutProblems.Count -gt 0 -and $Live) {
         Stop-Run "SQL cluster check: $($ClusterLayoutProblems.Count) problem(s), see the WARN lines above. Aborted before any reboot - nothing was changed."
     }
-    # A SQL_AG node that will be rebooted but whose SQL instance could not be
-    # reached in the pre-check aborts the run when its wave comes (no health
-    # gate, no failover possible) - after the earlier waves were rebooted and
-    # with every later wave left undone. Stop now instead, before any reboot.
-    # (A rejected -SqlCredential account is not tried again at all.)
+    # A SQL_AG node that needs a reboot but whose SQL instance could not be
+    # reached: it is tried again when its wave comes; if SQL still fails then,
+    # the node is skipped (nothing changed on it) and the run continues.
     $SqlUnreachable = @($State.Keys | Where-Object {
         $State[$_].Wave -like $SqlWaveTag -and $PreSql.ContainsKey($_) -and "$($PreSql[$_].Text)" -like 'SQL ERROR*' -and
         ($ForceRebootAll -or ($null -ne $PreData[$_] -and $PreData[$_].NeedsReboot -eq $true))
     })
-    foreach ($S in $SqlUnreachable) { Write-Log "[Pre-Check] $S needs a reboot in SQL_AG wave '$($State[$S].Wave)' but its SQL instance is not reachable: $($PreSql[$S].Text)" 'WARN' -Code 'precheck.sql.unreachable' }
-    if ($SqlUnreachable.Count -gt 0 -and $Live) {
-        Stop-Run "SQL not reachable on $($SqlUnreachable.Count) SQL_AG node(s) that need a reboot ($($SqlUnreachable -join ', ')). Their wave would abort the run halfway. Fix SQL access (port 1433 from this host, permissions) or move them out of the CSV. Aborted before any reboot - nothing was changed."
-    }
+    foreach ($S in $SqlUnreachable) { Write-Log "[Pre-Check] $S needs a reboot in SQL_AG wave '$($State[$S].Wave)' but its SQL instance is not reachable: $($PreSql[$S].Text). It will be SKIPPED (not rebooted) if SQL still fails when its wave comes; the other waves run." 'WARN' -Code 'precheck.sql.unreachable' }
     Write-Log "Stage 1 took $([math]::Round($StageSw.Elapsed.TotalSeconds)) s" 'DEBUG' -Code 'stage.end'
 
     # ==============================================================================
@@ -2916,6 +2937,7 @@ try {
     $Unreachable  = @($Summary | Where-Object { $_.Status -eq 'Unreachable' }).Count
     $Skipped      = @($Summary | Where-Object { $_.Action -eq 'Skipped (no reboot required)' }).Count
     $SkipUnknown  = @($Summary | Where-Object { $_.Action -eq 'Skipped (reboot state unknown)' })
+    $SqlSkipped   = @($Summary | Where-Object { $_.Action -in @('Skipped (SQL error)', 'Skipped (SQL_AG stopped)') })
     $Errors       = @($Summary | Where-Object { $_.Action -eq 'Error' }).Count
     $NotReached   = @($Summary | Where-Object { $_.Action -eq 'Not reached' }).Count
     $StillPending = @($Summary | Where-Object { $_.StillNeedsReboot -eq 'True' }).Count
@@ -2924,7 +2946,7 @@ try {
     $BuildOk       = @($Summary | Where-Object { $_.BuildCheck -eq 'OK' }).Count
     $BuildProblems = @($Summary | Where-Object { $_.BuildAttention -eq $true })
 
-    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count
+    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count
 
     # Per-server timelines (debug log only)
     foreach ($St in $State.Values) {
@@ -2943,6 +2965,7 @@ try {
     Write-Log "  Unreachable at post-check      : $Unreachable"
     Write-Log "  Skipped (no reboot required)   : $Skipped"
     Write-Log "  Skipped (reboot state unknown) : $($SkipUnknown.Count)"
+    Write-Log "  Skipped (SQL error)            : $($SqlSkipped.Count)"
     Write-Log "  Errors before/at reboot        : $Errors"
     Write-Log "  Not reached (run aborted)      : $NotReached"
     Write-Log "  Still flagged pending reboot   : $StillPending"
@@ -2957,6 +2980,12 @@ try {
     }
     if ($SkipUnknown.Count -gt 0) {
         $Attention.Add("Pending reboot not readable (Remote Registry, WinRM and WMI failed), not rebooted: $(($SkipUnknown | ForEach-Object { $_.Server }) -join ', ')")
+    }
+    foreach ($S in $SqlSkipped) {
+        $Attention.Add("SQL_AG $($S.Server): $($S.Action), NOT rebooted$(if ($S.Error) { " - $($S.Error)" })")
+    }
+    if ($SqlStopReason) {
+        $Attention.Add("SQL_AG maintenance stopped for the rest of the run: $SqlStopReason")
     }
     if ($StillDrained.Count -gt 0) {
         $Attention.Add("Restore health file manually on: $(($StillDrained | ForEach-Object { $_.Server }) -join ', ')")
@@ -2979,6 +3008,7 @@ try {
         'Unreachable'                = @{ N = $Unreachable; Warn = $true }
         'Skipped - no reboot needed' = @{ N = $Skipped }
         'Skipped - state unknown'    = @{ N = $SkipUnknown.Count; Warn = $true }
+        'Skipped - SQL error'        = @{ N = $SqlSkipped.Count; Warn = $true }
         'Errors'                     = @{ N = $Errors; Warn = $true }
         'Still pending reboot'       = @{ N = $StillPending }
         'Build OK'                   = @{ N = $BuildOk }
