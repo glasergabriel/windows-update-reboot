@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.8.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.8.1   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -54,8 +54,10 @@
     pending reboot are rebooted.
 
 .PARAMETER Force
-    Skip the interactive REBOOT confirmation (for scheduled tasks). Only has
-    an effect together with -Live.
+    Unattended run (scheduled tasks): with -Live, skips the REBOOT
+    confirmation. In every run, the HTML report is not opened at the end.
+    Without -Force, an interactive run opens the local HTML report (real
+    names) in the default browser when it finishes.
 
 .PARAMETER ExpectedBuildsPath
     Optional CSV with the OS build every Windows version must have after this
@@ -220,7 +222,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.8.0'
+$ScriptVersion = '2.8.1'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -2857,5 +2859,18 @@ try {
     }
 } finally {
     Complete-Run
+}
+
+# Someone at the console (no -Force, interactive session): open the local HTML
+# report (real names) in the default browser. Not for scheduled/unattended runs
+# (-Force, -NonInteractive, or no desktop). After Complete-Run, so console only.
+$Unattended = $Force -or -not [Environment]::UserInteractive -or @([Environment]::GetCommandLineArgs() -match '^-noni').Count -gt 0
+if ($RunCompleted -and -not $Unattended -and (Test-Path -LiteralPath $HtmlReportPath)) {
+    try {
+        Start-Process -FilePath $HtmlReportPath
+        Write-Host "Opening the HTML report in the browser."
+    } catch {
+        Write-Host "HTML report could not be opened ($($_.Exception.Message)). Open it by hand: $HtmlReportPath" -ForegroundColor Yellow
+    }
 }
 exit $ExitCode

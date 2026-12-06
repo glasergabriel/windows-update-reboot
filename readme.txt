@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.8.0
+ Staged-Reboot.ps1  -  version 2.8.1
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -216,8 +216,9 @@ the top shows every wave in run order with its servers.
                                  Without it: dry run, nothing is changed.
   -RebootAll                     Reboot every server in the CSV. Without
                                  it: only servers with a pending reboot.
-  -Force                         Do not ask to type REBOOT (scheduled
-                                 tasks). Only has an effect with -Live.
+  -Force                         Unattended run (scheduled tasks): with
+                                 -Live, do not ask to type REBOOT. Also:
+                                 the HTML report is not opened at the end.
   -ExpectedBuildsPath <path>     Optional. CSV with the build every Windows
                                  version must have after this month's
                                  update (section 7a). Default: the file
@@ -482,7 +483,9 @@ StagedReboot_2026-12-03_171149_DRYRUN_mdev_waves:
 
   C:\Scripts\stage-reboot\StagedReboot_<RunId>_<Mode>_<Csv>\
     LOCAL_ONLY_real_names\          REAL NAMES - keep it on this host
-      Reboot_Summary_Report.html    READABLE REPORT - open it in a browser
+      Reboot_Summary_Report.html    READABLE REPORT - opened in the default
+                                    browser at the end of an interactive run
+                                    (not with -Force or -NonInteractive)
       Reboot_Summary_Report.csv     per-server report, real names + alias
       alias_map.csv                 alias -> real name (SRV-01 = ...)
     debug_bundle\                   SANITIZED - no names, no IPs
@@ -665,6 +668,9 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.8.1  The local HTML report opens in the default browser when an
+         interactive run ends (not with -Force, -NonInteractive or in a
+         scheduled task without a desktop).
   2.8.0  -SqlCredential / -SqlCredentialFile: SQL connections with another
          domain account (network-only logon, like runas /netonly). The
          password is checked at the start where possible, never logged, and
