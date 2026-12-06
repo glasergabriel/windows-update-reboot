@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.9.1   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.9.2   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -222,7 +222,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.9.1'
+$ScriptVersion = '2.9.2'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -2669,11 +2669,18 @@ try {
     if ($ClusterLayoutProblems.Count -gt 0 -and $Live) {
         Stop-Run "SQL cluster check: $($ClusterLayoutProblems.Count) problem(s), see the WARN lines above. Aborted before any reboot - nothing was changed."
     }
-    # The -SqlCredential account was rejected in the pre-check: it is not tried
-    # again (AD lockout), so every SQL_AG node would fail. Stop before the first
-    # wave instead of rebooting the waves before the SQL_AG ones and then aborting.
-    if ($script:SqlCredBlocked -and $Live) {
-        Stop-Run "SQL account was rejected in the pre-check ($script:SqlCredBlocked). Every SQL_AG node would fail. Aborted before any reboot - nothing was changed."
+    # A SQL_AG node that will be rebooted but whose SQL instance could not be
+    # reached in the pre-check aborts the run when its wave comes (no health
+    # gate, no failover possible) - after the earlier waves were rebooted and
+    # with every later wave left undone. Stop now instead, before any reboot.
+    # (A rejected -SqlCredential account is not tried again at all.)
+    $SqlUnreachable = @($State.Keys | Where-Object {
+        $State[$_].Wave -like $SqlWaveTag -and $PreSql.ContainsKey($_) -and "$($PreSql[$_].Text)" -like 'SQL ERROR*' -and
+        ($ForceRebootAll -or ($null -ne $PreData[$_] -and $PreData[$_].NeedsReboot -eq $true))
+    })
+    foreach ($S in $SqlUnreachable) { Write-Log "[Pre-Check] $S needs a reboot in SQL_AG wave '$($State[$S].Wave)' but its SQL instance is not reachable: $($PreSql[$S].Text)" 'WARN' -Code 'precheck.sql.unreachable' }
+    if ($SqlUnreachable.Count -gt 0 -and $Live) {
+        Stop-Run "SQL not reachable on $($SqlUnreachable.Count) SQL_AG node(s) that need a reboot ($($SqlUnreachable -join ', ')). Their wave would abort the run halfway. Fix SQL access (port 1433 from this host, permissions) or move them out of the CSV. Aborted before any reboot - nothing was changed."
     }
     Write-Log "Stage 1 took $([math]::Round($StageSw.Elapsed.TotalSeconds)) s" 'DEBUG' -Code 'stage.end'
 

@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.9.1
+ Staged-Reboot.ps1  -  version 2.9.2
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -675,6 +675,11 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.9.2  A LIVE run stops before the first wave when a SQL_AG node that
+         needs a reboot could not be reached over SQL in the pre-check
+         (WARN in a dry run). Before, the run rebooted the waves ahead of
+         it, aborted at that node and left every later wave undone. This
+         replaces the narrower 2.9.1 check for a rejected -SqlCredential.
   2.9.1  A LIVE run stops before the first wave when the -SqlCredential
          account was rejected in the pre-check (before, the waves ahead of
          the SQL_AG waves were rebooted and the run then aborted at the
