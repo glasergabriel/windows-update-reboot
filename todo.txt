@@ -1,6 +1,6 @@
 ==============================================================================
  TODO - open tasks after the dry runs of 2026-12-03
- (Staged-Reboot 2.11.0, Update-ExpectedBuilds 1.6.0)
+ (Staged-Reboot 2.12.0, Update-ExpectedBuilds 1.6.0)
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
 names are in the local report of that run:
@@ -151,6 +151,22 @@ from the endpoint mapper)" - RPC to its cluster service is blocked.
   [ ] Many servers in BOTH environments booted 21:43-21:48 on 2026-12-06,
       before any script run: probably an SCCM maintenance window. Make
       sure it does not overlap the staged reboot runs.
+
+  PRE LIVE run 2026-12-06_224833 (2.10.0, no -SqlCredential). Aliases of
+  THAT run: SQL_AG nodes SRV-20, SRV-22, SRV-23.
+    - The run completed: 9 servers rebooted and verified, 13 had no
+      pending reboot, the 3 SQL_AG nodes were skipped (not rebooted, still
+      need a reboot). Same SQL error on all three: TCP did not answer in
+      10 s, then the named-pipes fallback got "Access is denied".
+      Since 2.12.0 the port check fails in 3 s and there is no SMB
+      fallback any more.
+  [ ] The admin host ran 2.10.0: copy 2.12.0 there.
+  [ ] The admin host has no Staged-Reboot.settings.psd1 (WARN at start,
+      domain not masked in the debug bundle). The sanitizer check was
+      CLEAN this time, but create the file before the next run.
+  [ ] Open TCP 1433 from the admin host to SRV-20, SRV-22, SRV-23 (or give
+      the real port in the CSV), then reboot those three with a new run.
+  [ ] SRV-08 and SRV-18 still BEHIND (no update waiting) - see above.
 
 
 ------------------------------------------------------------------------------

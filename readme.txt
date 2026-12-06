@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.11.0
+ Staged-Reboot.ps1  -  version 2.12.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -39,7 +39,9 @@ enough).
                            F5_Drain wave -> one at a time, out of the F5 pool
                            SQL_AG wave   -> one at a time, AG failover and
                                             cluster pause around the reboot
-  Stage 3  Post-check    Every server checked again, including the BUILD
+  Stage 3  Post-check    Waits up to 10 min for servers rebooted in this
+                         run that do not answer yet, then every server is
+                         checked again, including the BUILD
                          CHECK: is the OS build the latest one (section 7a)?
                          CSV report written. Always runs, even if stage 2
                          was aborted.
@@ -119,6 +121,9 @@ Network from the admin host to every target
     reboot verification.
   * SQL_AG waves also: TCP 1433 or the instance port (UDP 1434 for named
     instances) and RPC (TCP 135 + dynamic ports) to every SQL node.
+    The script checks the SQL port (3 s) before each SQL connection; when
+    it is closed the node is skipped and the SQL account is NOT used.
+    SQL connections use TCP only (no named-pipes fallback over SMB).
 
 SQL permissions (SQL_AG waves) - on EVERY replica, no sysadmin needed
     GRANT VIEW SERVER STATE          TO [DOMAIN\account];
@@ -703,6 +708,20 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.12.0 SQL port check: before each SQL connection the script checks
+         that the SQL TCP port (1433, or the port in "host,port") answers
+         within 3 s. If not, the node fails at once with "SQL port check:
+         TCP 1433 is not reachable from this host" and the SQL account is
+         not used. SQL connections are TCP only ("tcp:" prefix): the
+         named-pipes fallback over SMB is gone, so a blocked port no longer
+         sends the account over SMB ("Access is denied", 1326, AD
+         bad-password count). Named instances ("host\name") skip the
+         port check (the port comes from the SQL Browser).
+         Post-check waits up to 10 min for servers rebooted in this run
+         that do not answer yet (no false "Unreachable" for a server that
+         was still booting); a second boot after the confirmed reboot is
+         noted in the log. A skipped SQL_AG node is listed once under
+         ATTENTION (not again as a SQL error).
   2.11.0 No SQL problem stops the run any more. The SQL cluster check
          skips the affected servers ("Skipped (SQL cluster check)")
          instead of stopping a LIVE run. An unusable SQL account

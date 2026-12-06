@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.11.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.12.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -237,7 +237,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.11.0'
+$ScriptVersion = '2.12.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -264,6 +264,7 @@ $DomainCore     = $DomainSuffix.TrimStart('.')
 # Fixed internal settings
 $ShutdownGraceSeconds      = 60        # wait after shutdown before the first poll
 $PollIntervalSeconds       = 15
+$PostCheckWaitMinutes      = 10        # post-check: max wait for servers rebooted in this run to answer again
 $ClockSkewToleranceMinutes = 5         # allowed clock difference between this host and the targets
 $ShutdownReason            = 'p:2:17'  # Planned / Operating System: Hot fix (Shutdown Event Tracker)
 $ShutdownComment           = 'Staged patch reboot (wave controller)'
@@ -1544,8 +1545,18 @@ function Invoke-SqlQuery {
     )
     if ($script:SqlDisabled) { throw "SQL not used in this run ($script:SqlDisabled)" }
     $Sw = New-Stopwatch
+    # Host and TCP port of the instance: "host,port" uses that port, a default
+    # instance uses 1433. A named instance ("host\name") gets its port from the
+    # SQL Browser service, so there is no fixed port to check up front.
+    $SqlHost, $SqlPort = ($Instance -replace '^tcp:', '') -split ',', 2
+    $Named = $SqlHost -match '\\'
+    $SqlHost = ($SqlHost -split '\\', 2)[0]
+    $SqlPort = if ($SqlPort) { [int]$SqlPort } else { 1433 }
     $Builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
-    $Builder['Data Source']         = $Instance
+    # tcp: forces TCP. Without it SqlClient falls back to named pipes over SMB
+    # when TCP fails, and that SMB logon sends the SQL account (1326 / access
+    # denied / AD bad-password count) even though SQL itself was never reached.
+    $Builder['Data Source']         = if ($Instance -match '^tcp:') { $Instance } else { "tcp:$Instance" }
     $Builder['Initial Catalog']     = 'master'
     $Builder['Integrated Security'] = $true
     $Builder['Connect Timeout']     = 10
@@ -1553,6 +1564,14 @@ function Invoke-SqlQuery {
 
     $Conn = New-Object System.Data.SqlClient.SqlConnection($Builder.ConnectionString)
     try {
+        # Port check BEFORE the connection: when the SQL port is closed from this
+        # host, stop here - the SQL account is not used, so a blocked port can
+        # never count as a bad password or lock the account out.
+        if (-not $Named) {
+            try { $PortMs = Test-TcpPort -ComputerName $SqlHost -Port $SqlPort -TimeoutMs 3000 }
+            catch { throw "SQL port check: TCP $SqlPort is not reachable from this host ($(Get-InnermostMessage $_.Exception)) - not connected, the SQL account was not used" }
+            if (-not $SqlSeen.ContainsKey($Instance)) { Write-Log "[SQL][$Instance] Port check: TCP $SqlPort open ($PortMs ms)" 'TRACE' -Code 'sql.port' }
+        }
         if ($SqlIdentity) {
             # -SqlCredential: authenticate as that account. Windows sends the
             # credentials only while the connection opens; the open connection
@@ -2786,6 +2805,33 @@ try {
     $Ctx.Stage = 'STAGE3'
     $StageSw.Restart()
     Write-Log "=== STAGE 3: Post-Check verification & CSV report ==="
+
+    # Servers rebooted in this run can stop answering again right after the
+    # boot was confirmed: a second restart while updates are configured, or
+    # services still starting. Wait (all together) until they answer before
+    # the post-check, so a good reboot is not reported as Unreachable.
+    $Waiting = New-Object System.Collections.Generic.List[string]
+    foreach ($St in $State.Values) { if ($St.RebootIssued) { $Waiting.Add($St.Server) } }
+    if ($Waiting.Count -gt 0) {
+        $WaitDeadline = (Get-Date).AddMinutes($PostCheckWaitMinutes)
+        $Round = 0
+        while ($Waiting.Count -gt 0) {
+            $Round++
+            foreach ($S in @($Waiting)) {
+                $Ctx.Server = $S
+                try { $null = Get-ServerStatus -ComputerName $S -DiagLevel 'TRACE' -BootOnly; $null = $Waiting.Remove($S) }
+                catch { Write-Log "[Post-Check][$S] not answering yet (round $Round): $($_.Exception.Message)" 'TRACE' -Code 'postcheck.wait' }
+            }
+            $Ctx.Server = ''
+            if ($Waiting.Count -eq 0 -or (Get-Date) -ge $WaitDeadline) { break }
+            if ($Round -eq 1) { Write-Log "[Post-Check] $($Waiting.Count) rebooted server(s) not answering again yet (second restart or still starting) - waiting up to $PostCheckWaitMinutes min: $($Waiting -join ', ')" 'WARN' -Code 'postcheck.wait.start' }
+            Start-Sleep -Seconds $PollIntervalSeconds
+        }
+        if ($Round -gt 1) {
+            Write-Log "[Post-Check] Wait for rebooted servers done after $Round round(s)$(if ($Waiting.Count) { "; still not answering: $($Waiting -join ', ')" } else { ': all answer again' })." $(if ($Waiting.Count) { 'WARN' } else { 'INFO' }) -Code 'postcheck.wait.end'
+        }
+    }
+
     $PostData = @{}
     $Summary = @(foreach ($St in $State.Values) {
         $Server = $St.Server
@@ -2823,6 +2869,11 @@ try {
             Write-SqlNodeDiagnostics -Server $Server -St $St -Label 'post-check'
         }
 
+        if ($St.RebootIssued -and $null -ne $Post -and $null -ne $St.Timing['BootTimeAfter'] -and $null -ne $Post.BootTime -and
+            $Post.BootTime -gt ([datetime]$St.Timing['BootTimeAfter']).AddMinutes(1)) {
+            Write-Log "[Post-Check][$Server] Booted again after the confirmed reboot: $(Format-Time $St.Timing['BootTimeAfter']) -> $(Format-Time $Post.BootTime) (second restart, e.g. while updates were configured)." 'INFO' -Code 'postcheck.reboot.again'
+            Add-Timeline $St 'booted.again' "boot $(Format-Time $Post.BootTime)"
+        }
         if ($St.RebootIssued -and $null -ne $Post) {
             Write-RebootEvents -Server $Server -Since $St.IssuedAt.AddMinutes(-10) -Max 40 -Label 'around the reboot'
         }
@@ -3017,7 +3068,7 @@ try {
     if ($StillDrained.Count -gt 0) {
         $Attention.Add("Restore health file manually on: $(($StillDrained | ForEach-Object { $_.Server }) -join ', ')")
     }
-    foreach ($S in $SqlProblems) {
+    foreach ($S in @($SqlProblems | Where-Object { $SqlSkipped -notcontains $_ })) {   # skipped ones are listed above
         $Attention.Add("SQL $($S.Server): cluster node $($S.ClusterNodeState) | $($S.SqlAfter)")
     }
     foreach ($S in @($Summary | Where-Object { $_.Status -in @('Unreachable', 'NOT REBOOTED') -or $_.Action -eq 'Error' })) {
