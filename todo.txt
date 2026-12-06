@@ -130,6 +130,27 @@ from the endpoint mapper)" - RPC to its cluster service is blocked.
   [ ] Wave2A_SQL (SRV-09): if that server is in a SQL cluster too, rename
       its wave to contain SQL_AG.
 
+  PRE LIVE run 2026-12-06_222214 (2.9.0, no -SqlCredential). Aliases of
+  THAT run: SQL_AG nodes SRV-20, SRV-22, SRV-23.
+    - Same picture as mdev: TCP to SQL did not answer (10 s) on all three,
+      then the named-pipes fallback got "Access is denied". The run aborted
+      at SRV-22 (first SQL_AG wave); Wave2..4 were not reached, so 11
+      servers with a pending reboot were NOT rebooted. 2.9.2 stops such a
+      LIVE run before the first wave instead.
+    - TCP 1433 fails from the admin host in BOTH environments: most likely
+      a firewall between the admin host and the SQL servers, or SQL on
+      another port. Check from the admin host:
+        Test-NetConnection SERVER.FQDN -Port 1433
+      If SQL uses another port, put it in the CSV sqlinstance column as
+      SERVER.FQDN,PORT (or SERVER.FQDN\INSTANCE when the SQL Browser,
+      UDP 1434, is reachable).
+  [ ] SRV-08 and SRV-18 (PRE run) rebooted at about 21:45 but are still on
+      the old build with no update waiting: the November CU did not
+      install there - check SCCM (same as task 5).
+  [ ] Many servers in BOTH environments booted 21:43-21:48 on 2026-12-06,
+      before any script run: probably an SCCM maintenance window. Make
+      sure it does not overlap the staged reboot runs.
+
 
 ------------------------------------------------------------------------------
 4. Failover Clustering module on the admin host                [HIGH before LIVE]
