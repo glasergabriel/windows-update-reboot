@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.7.0
+ Staged-Reboot.ps1  -  version 2.8.0
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -128,6 +128,31 @@ SQL permissions (SQL_AG waves) - on EVERY replica, no sysadmin needed
   Cluster: full control on the cluster (local Administrators on the nodes
   have it by default).
 
+SQL with another domain account (-SqlCredential / -SqlCredentialFile)
+  By default the SQL connections use the logged-on user. To use another
+  domain account for SQL only (like "runas /netonly"):
+    .\Staged-Reboot.ps1 -CsvPath .\mdev_waves.csv -SqlCredential DOMAIN\sqluser
+  PowerShell asks for the password. The SQL permissions above are then
+  needed for THAT account. Cluster, server checks and reboots still use the
+  logged-on user.
+  Scheduled runs (-Force): save the credential once, logged on as the
+  account that runs the task, on the same host:
+    Get-Credential DOMAIN\sqluser | Export-Clixml C:\Scripts\stage-reboot\sql.cred
+  then run with -SqlCredentialFile C:\Scripts\stage-reboot\sql.cred
+  Password security:
+  * The file is encrypted with Windows DPAPI: only that Windows user on
+    that computer can decrypt it. A copy on another PC is useless.
+  * There is no parameter for a plain-text password. The password stays a
+    SecureString and is never written to the console, logs, reports or
+    the debug bundle (the account name shows as SQLACCOUNT there).
+  * The password is checked at the start when this host's domain can do
+    it: a wrong password (account in this host's domain), a locked,
+    disabled or expired account stops the run before anything is done.
+  * After one rejected SQL logon the account is not tried again in that
+    run, so a wrong password cannot lock the account out in AD.
+  Note: this changes WHO logs on to SQL. It does not help when the SQL
+  port is blocked (a TCP timeout is a network/firewall problem).
+
 F5 waves
   * A health file on each web server, by default
     C:\inetpub\wwwroot\health.txt (change with -F5HealthRelPath). The F5
@@ -220,6 +245,10 @@ the top shows every wave in run order with its servers.
                                  next node. Default 60 (0-600).
   -SqlSyncTimeoutMinutes <n>     Max wait for all AGs to be HEALTHY after a
                                  SQL node returns. Default 30 (5-480).
+  -SqlCredential <DOMAIN\user>   Domain account for the SQL connections only
+                                 (asks for the password). See section 3.
+  -SqlCredentialFile <path>      The same from an Export-Clixml file
+                                 (scheduled runs). See section 3.
 
 Fixed inside the script
   60 s wait after the reboot command before the first check, a check every
@@ -636,6 +665,10 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.8.0  -SqlCredential / -SqlCredentialFile: SQL connections with another
+         domain account (network-only logon, like runas /netonly). The
+         password is checked at the start where possible, never logged, and
+         the account is not retried after a rejected logon (no AD lockout).
   2.7.0  HTML summary report (real names locally, sanitized copy in the
          debug bundle). Console: time without date, long lines broken up
          into indented lines that fit the window, stage headers set apart.

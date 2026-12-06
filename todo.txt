@@ -1,6 +1,6 @@
 ==============================================================================
  TODO - open tasks after the dry runs of 2026-12-03
- (Staged-Reboot 2.6.2, Update-ExpectedBuilds 1.6.0)
+ (Staged-Reboot 2.8.0, Update-ExpectedBuilds 1.6.0)
 ==============================================================================
 Server names below are the aliases from the debug log (SRV-xx). The real
 names are in the local report of that run:
@@ -96,7 +96,10 @@ from the endpoint mapper)" - RPC to its cluster service is blocked.
   [ ] Test-NetConnection SERVER -Port 1433
   [ ] If SQL listens on another port: note it (the CSV sqlinstance column
       may need it)
-  [ ] Grant the run account on EVERY replica (see readme, SQL permissions):
+  NEW (2.8.0): if the SQL rights are on another domain account, run with
+      -SqlCredential DOMAIN\sqluser (or -SqlCredentialFile, see readme).
+      This does not fix the 11 s TCP timeout - that is the network/port.
+  [ ] Grant the run account (or the -SqlCredential account) on EVERY replica (see readme, SQL permissions):
         GRANT VIEW SERVER STATE   TO [DOMAIN\account];
         GRANT VIEW ANY DEFINITION TO [DOMAIN\account];
         GRANT ALTER ANY AVAILABILITY GROUP TO [DOMAIN\account];

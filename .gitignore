@@ -6,3 +6,6 @@ msite_waves.csv
 expected_builds.csv
 Logs/
 *.zip
+
+# Saved SQL credentials (DPAPI encrypted, but never commit them)
+*.cred

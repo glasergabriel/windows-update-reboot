@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.7.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.8.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -72,6 +72,28 @@
     (catches servers left behind, but not a month where all of them missed
     the update).
 
+.PARAMETER SqlCredential
+    Domain account for the SQL connections (SQL_AG waves) when it is not the
+    logged-on user, e.g. -SqlCredential DOMAIN\sqluser (asks for the
+    password). Works like "runas /netonly": only the SQL connections use
+    this account (Windows authentication, Kerberos or NTLM). The cluster
+    cmdlets, the server checks and the reboots still use the logged-on user.
+    The password is checked once at the start when this host's domain can
+    check it; otherwise a wrong password shows at the first SQL connection.
+
+.PARAMETER SqlCredentialFile
+    The same account from a file, for scheduled runs (-Force). Create it
+    while logged on as the account that will run the script, on this host:
+        Get-Credential DOMAIN\sqluser | Export-Clixml C:\Scripts\stage-reboot\sql.cred
+    The password in the file is encrypted with Windows DPAPI: only that
+    Windows user on this computer can read it.
+    Password handling: kept as a SecureString, never written to the console,
+    the logs, the reports or the debug bundle (the account name is replaced
+    by SQLACCOUNT there). There is no parameter for a plain-text password.
+    It is copied to unmanaged memory only for the Windows logon call and
+    that memory is zeroed right after. After one rejected logon the account
+    is not tried again in the run, so a wrong password cannot lock it out.
+
 .PARAMETER LogLevel
     Detail written to the debug bundle (the console always shows Info):
       Info  - same lines as the console
@@ -91,6 +113,7 @@
     and for the account running it:
       * Cluster: full control on the cluster (local Administrators on the
         nodes have it by default)
+    and for the SQL account (the running account, or -SqlCredential):
       * SQL (on EVERY replica, no sysadmin needed):
           GRANT VIEW SERVER STATE TO [DOMAIN\account];
           GRANT VIEW ANY DEFINITION TO [DOMAIN\account];
@@ -113,6 +136,10 @@
 .EXAMPLE
     powershell.exe -NoProfile -File C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live -RebootAll -Force
     Unattended live run (scheduled task). No prompt.
+
+.EXAMPLE
+    .\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\mdev_waves.csv -SqlCredential DOMAIN\sqluser
+    Dry run; SQL connections use DOMAIN\sqluser (asks for its password).
 #>
 #Requires -Version 5.1
 [CmdletBinding()]
@@ -138,6 +165,15 @@ param(
     # Without it every server is compared with the newest build of the same OS seen in this run.
     [ValidateScript({ if (Test-Path -LiteralPath $_ -PathType Leaf) { $true } else { throw "Expected builds file not found: $_" } })]
     [string]$ExpectedBuildsPath,
+
+    # Domain account for the SQL connections only (like runas /netonly). Default: the logged-on user.
+    [System.Management.Automation.PSCredential]
+    [System.Management.Automation.Credential()]
+    $SqlCredential = [System.Management.Automation.PSCredential]::Empty,
+
+    # The same from a file written with Get-Credential | Export-Clixml (scheduled runs).
+    [ValidateScript({ if (Test-Path -LiteralPath $_ -PathType Leaf) { $true } else { throw "SQL credential file not found: $_" } })]
+    [string]$SqlCredentialFile,
 
     [ValidateSet('Info', 'Debug', 'Trace')] [string]$LogLevel = 'Trace'
 )
@@ -184,7 +220,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.7.0'
+$ScriptVersion = '2.8.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -202,6 +238,8 @@ $ShutdownComment           = 'Staged patch reboot (wave controller)'
 $F5WaveTag                 = '*F5_Drain*'
 $SqlWaveTag                = '*SQL_AG*'
 $ClusterModuleOk           = $false    # set after the CSV is loaded, only if SQL_AG waves exist
+$SqlIdentity               = $null     # network-only logon of -SqlCredential (Initialize-SqlCredential)
+$SqlCredBlocked            = $null     # set after the SQL account was rejected once (no more tries)
 $RunCompleted              = $false
 $ExitCode                  = 0
 
@@ -1324,6 +1362,93 @@ SELECT @@SERVERNAME AS server_name,
 
 $SqlSeen = @{}   # instances already connected once (version logged)
 
+# -SqlCredential / -SqlCredentialFile: a network-only logon (LOGON32_LOGON_NEW_CREDENTIALS,
+# the same as "runas /netonly"). The token keeps the local identity of the
+# running user and uses the given account only for outgoing authentication,
+# so the account needs no rights on this host. The LogonUser wrapper is
+# compiled only when a SQL credential is given (Add-Type takes ~1 s).
+$LogonUserCode = @'
+using System;
+using System.Runtime.InteropServices;
+public static class StagedRebootLogon {
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool LogonUser(string user, string domain, IntPtr password, int logonType, int provider, out IntPtr token);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr handle);
+}
+'@
+
+# Logs on with the given credential (logon type 9 or 3). Returns the token
+# handle, or throws Win32Exception (NativeErrorCode = the Win32 error).
+function Invoke-LogonUser {
+    param([System.Management.Automation.PSCredential]$Credential, [int]$LogonType, [int]$Provider)
+    $Name = $Credential.UserName
+    $Domain = $null
+    if ($Name -match '^([^\\]+)\\(.+)$') { $Domain = $Matches[1]; $Name = $Matches[2] }   # DOMAIN\user; user@domain stays as is
+    $Ptr = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($Credential.Password)
+    try {
+        $Token = [IntPtr]::Zero
+        if (-not [StagedRebootLogon]::LogonUser($Name, $Domain, $Ptr, $LogonType, $Provider, [ref]$Token)) {
+            throw (New-Object ComponentModel.Win32Exception ([Runtime.InteropServices.Marshal]::GetLastWin32Error()))
+        }
+        return $Token
+    } finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($Ptr)
+    }
+}
+
+# Reads -SqlCredential / -SqlCredentialFile, checks the password where this
+# host can, and sets $SqlIdentity for Invoke-SqlQuery. Stops the run on a
+# credential that is certainly wrong.
+function Initialize-SqlCredential {
+    $Cred = $SqlCredential
+    if ($SqlCredentialFile) {
+        try { $Cred = Import-Clixml -LiteralPath $SqlCredentialFile -ErrorAction Stop }
+        catch { Stop-Run "SQL credential file could not be read: $(Get-InnermostMessage $_.Exception). It can only be read by the Windows user that created it, on the same computer. Nothing was changed." }
+        if ($Cred -isnot [System.Management.Automation.PSCredential]) { Stop-Run "SQL credential file does not hold a credential (create it with Get-Credential | Export-Clixml). Nothing was changed." }
+    }
+    if (-not $Cred -or $Cred -eq [System.Management.Automation.PSCredential]::Empty) { return }
+    if (-not ('StagedRebootLogon' -as [type])) { Add-Type -TypeDefinition $LogonUserCode }
+
+    $User = $Cred.UserName
+    # The account is never written to the debug bundle in clear text
+    $null = Register-Alias -Name $User -Kind 'ACCOUNT' -Alias 'SQLACCOUNT'
+    $Bare = ($User -replace '^[^\\]+\\', '') -replace '@.*$', ''
+    if ($Bare.Length -ge 3) { $null = Register-Alias -Name $Bare -Kind 'ACCOUNT' -Alias 'SQLACCOUNT' }
+
+    # 1. Password check with a network logon (type 3). Works when this host's
+    #    domain can reach the account's domain; other failures only warn.
+    try {
+        $T = Invoke-LogonUser -Credential $Cred -LogonType 3 -Provider 0
+        $null = [StagedRebootLogon]::CloseHandle($T)
+        Write-Log "SQL account ${User}: password checked." 'DEBUG' -Code 'prereq.sqlcred.verified'
+    } catch {
+        $Err = $_.Exception.InnerException
+        if (-not $Err) { $Err = $_.Exception }
+        $Code = if ($Err -is [ComponentModel.Win32Exception]) { $Err.NativeErrorCode } else { 0 }
+        # 1327 restriction, 1330 password expired, 1331 disabled, 1909 locked out:
+        # certain. 1326 (bad user name or password) is certain only for an account
+        # of this host's own domain or a local one: for a domain this host cannot
+        # reach through a trust, Windows also answers 1326.
+        $AcctDomain = if ($User -match '^([^\\]+)\\') { $Matches[1] } elseif ($User -match '@(.+)$') { $Matches[1] } else { '' }
+        $OwnDomain = $AcctDomain -in @('', '.', $env:COMPUTERNAME, $env:USERDOMAIN, $env:USERDNSDOMAIN)
+        if ($Code -in 1327, 1330, 1331, 1909 -or ($Code -eq 1326 -and $OwnDomain)) {
+            Stop-Run "SQL account ${User}: $($Err.Message.TrimEnd('.')) (Win32 error $Code). Nothing was changed."
+        }
+        Write-Log "SQL account ${User}: password could not be checked on this host ($($Err.Message.TrimEnd('.'))). A wrong password shows at the first SQL connection." 'WARN' -Code 'prereq.sqlcred.unverified'
+    }
+
+    # 2. Network-only logon used for every SQL connection
+    try {
+        $T = Invoke-LogonUser -Credential $Cred -LogonType 9 -Provider 3
+        try { $script:SqlIdentity = New-Object System.Security.Principal.WindowsIdentity($T) }
+        finally { $null = [StagedRebootLogon]::CloseHandle($T) }
+    } catch {
+        Stop-Run "SQL account ${User}: network logon failed: $(Get-InnermostMessage $_.Exception). Nothing was changed."
+    }
+    Write-Log "SQL connections use the account $User (Windows authentication, like runas /netonly). Cluster, server checks and reboots use $env:USERDOMAIN\$env:USERNAME." 'INFO' -Code 'prereq.sqlcred'
+}
+
 # Runs a query and outputs one DataRow per result row (callers wrap in @()).
 # Logs connect/query timings (TRACE), result rows (TRACE), failures (DEBUG).
 # Names found in the result (AGs, replicas, cluster) get aliases BEFORE logging.
@@ -1346,7 +1471,29 @@ function Invoke-SqlQuery {
 
     $Conn = New-Object System.Data.SqlClient.SqlConnection($Builder.ConnectionString)
     try {
-        $Conn.Open()
+        if ($SqlIdentity) {
+            # -SqlCredential: authenticate as that account. Windows sends the
+            # credentials only while the connection opens; the open connection
+            # stays that account's session after Undo(). Connection pooling is
+            # safe: every SQL connection of the run is opened this way.
+            # After one password-type failure the account is not tried again in
+            # this run: each retry would count as a bad password in AD and could
+            # lock the account out.
+            if ($script:SqlCredBlocked) { throw "SQL account not used again in this run (it failed before: $script:SqlCredBlocked)" }
+            $Imp = $SqlIdentity.Impersonate()
+            try { $Conn.Open() }
+            catch {
+                $Why = Get-InnermostMessage $_.Exception
+                if ($Why -match 'untrusted domain|user name or password is incorrect|logon failure|account is (currently )?locked|password has expired|account is disabled') {
+                    $script:SqlCredBlocked = $Why
+                    Write-Log "[SQL][$Instance] SQL account rejected: $Why - it is not tried again in this run (avoids an AD lockout). Check the user name and password." 'ERROR' -Code 'sql.cred.rejected'
+                }
+                throw
+            }
+            finally { $Imp.Undo() }
+        } else {
+            $Conn.Open()
+        }
         $OpenMs = $Sw.ElapsedMilliseconds
         if (-not $SqlSeen.ContainsKey($Instance)) {
             $SqlSeen[$Instance] = $true
@@ -2293,6 +2440,9 @@ try {
             }
             Write-Log "FailoverClusters module not found - cluster steps cannot be simulated, and a LIVE run will refuse to start." 'WARN'
         }
+        Initialize-SqlCredential
+    } elseif ($SqlCredentialFile -or $SqlCredential -ne [System.Management.Automation.PSCredential]::Empty) {
+        Write-Log "SQL credential given, but this CSV has no SQL_AG waves - not used." 'INFO' -Code 'prereq.sqlcred.unused'
     }
 
     # --- WinRM to a domain without Kerberos (e.g. reached over an external trust) ---
