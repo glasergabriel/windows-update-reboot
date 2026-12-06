@@ -1,5 +1,5 @@
 ==============================================================================
- Staged-Reboot.ps1  -  version 2.9.0
+ Staged-Reboot.ps1  -  version 2.9.1
  Monthly Windows Update automation: staged, verified reboot of servers in
  waves, with F5 drain, SQL Server Always On maintenance, a check that the
  latest build is installed, and sanitized debug logging.
@@ -675,6 +675,13 @@ Server "Skipped (reboot state unknown)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.9.1  A LIVE run stops before the first wave when the -SqlCredential
+         account was rejected in the pre-check (before, the waves ahead of
+         the SQL_AG waves were rebooted and the run then aborted at the
+         first SQL node). Cluster node names of hosts with names longer
+         than 15 characters are looked up in the cluster (NetBIOS form).
+         The "host running this script is in the CSV" check also matches
+         its full host name, not only the 15-character NetBIOS name.
   2.9.0  Sanitizer: the 15-character NetBIOS form of long host names (used
          in event log messages and cluster node names) is replaced too -
          2.8.1 leaked it. SQL cluster check before any reboot (nodes in

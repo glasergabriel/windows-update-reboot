@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.9.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.9.1   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -222,7 +222,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.9.0'
+$ScriptVersion = '2.9.1'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -1665,9 +1665,27 @@ function Write-AgDiagnostics {
     }
 }
 
+# Cluster node name of a server. Usually its short host name; a host name
+# longer than 15 characters can appear in the cluster as its NetBIOS form
+# (first 15 characters), so for those the node list is asked once.
+$ClusterNodeNames = @{}
 function Get-ClusterNodeName {
     param([string]$Server)
-    return Get-ShortName $Server
+    $Short = Get-ShortName $Server
+    if ($Short.Length -le 15 -or -not $ClusterModuleOk) { return $Short }
+    if ($ClusterNodeNames.ContainsKey($Server)) { return $ClusterNodeNames[$Server] }
+    try {
+        $Names = @(Get-ClusterNode -Cluster $Server -ErrorAction Stop | ForEach-Object { [string]$_.Name })
+        foreach ($Want in @($Short, $Short.Substring(0, 15))) {
+            $Hit = @($Names | Where-Object { $_ -eq $Want }) | Select-Object -First 1
+            if ($Hit) {
+                $ClusterNodeNames[$Server] = $Hit   # cached only when found
+                if ($Hit.Length -lt $Short.Length) { Write-Log "[Cluster][$Server] Node name in the cluster is the 15-character NetBIOS form." 'DEBUG' -Code 'cluster.nodename' }
+                return $Hit
+            }
+        }
+    } catch {}
+    return $Short
 }
 
 # Node state as text (Up / Paused / Down / Joining / Unknown ...). Never throws.
@@ -2458,7 +2476,9 @@ try {
     if ($State.Count -eq 0) { Stop-Run "CSV file $CsvPath contains no usable server rows. Nothing was changed." }
 
     # The host running this script must never be in the list: rebooting it kills the run halfway
-    $SelfTargets = @($State.Keys | Where-Object { (Get-ShortName $_) -in @($env:COMPUTERNAME, 'localhost') -or $_ -in @('127.0.0.1', '::1') })
+    # COMPUTERNAME is the NetBIOS name (max 15 characters); GetHostName() is the full host name
+    $SelfNames   = @($env:COMPUTERNAME, [System.Net.Dns]::GetHostName(), 'localhost')
+    $SelfTargets = @($State.Keys | Where-Object { (Get-ShortName $_) -in $SelfNames -or $_ -in @('127.0.0.1', '::1') })
     if ($SelfTargets.Count -gt 0) {
         if ($Live) { Stop-Run "The CSV contains the host running this script ($($SelfTargets -join ', ')). Run the script from another host or remove that line. Nothing was changed." }
         Write-Log "The CSV contains the host running this script ($($SelfTargets -join ', ')). A LIVE run will refuse to start." 'WARN'
@@ -2648,6 +2668,12 @@ try {
     foreach ($P in $ClusterLayoutProblems) { Write-Log "[Pre-Check] SQL cluster: $P" 'WARN' -Code 'precheck.cluster.layout' }
     if ($ClusterLayoutProblems.Count -gt 0 -and $Live) {
         Stop-Run "SQL cluster check: $($ClusterLayoutProblems.Count) problem(s), see the WARN lines above. Aborted before any reboot - nothing was changed."
+    }
+    # The -SqlCredential account was rejected in the pre-check: it is not tried
+    # again (AD lockout), so every SQL_AG node would fail. Stop before the first
+    # wave instead of rebooting the waves before the SQL_AG ones and then aborting.
+    if ($script:SqlCredBlocked -and $Live) {
+        Stop-Run "SQL account was rejected in the pre-check ($script:SqlCredBlocked). Every SQL_AG node would fail. Aborted before any reboot - nothing was changed."
     }
     Write-Log "Stage 1 took $([math]::Round($StageSw.Elapsed.TotalSeconds)) s" 'DEBUG' -Code 'stage.end'
 
