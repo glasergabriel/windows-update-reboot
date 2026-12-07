@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.14.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.15.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -44,9 +44,14 @@
     ADMINHOST and the running account by ACCOUNT. The console shows real names.
 
 .PARAMETER CsvPath
-    MANDATORY. CSV with columns: servername, wave. Optional column:
+    MANDATORY. CSV with columns: servername, wave. Optional columns:
     sqlinstance (only for SQL_AG waves when the SQL instance is not the
-    default instance on the server, e.g. SQL01\PROD).
+    default instance on the server, e.g. SQL01\PROD);
+    services (app check: services that must run after the reboot, names
+    separated by |, e.g. W3SVC|MyAppSvc; "none" = no service check; default
+    W3SVC if installed for F5_Drain waves, nothing for the others);
+    checkurl (app check: a URL that must answer after the reboot, e.g.
+    http://web01/health - 2xx, 3xx, 401 or 403 count as up).
 
 .PARAMETER Live
     Actually drain, fail over and reboot. Without it: dry run.
@@ -147,6 +152,18 @@
     (needs 3x their size + 2 GB free on C:), starts DISM /Add-Package
     /NoRestart there (WMI/DCOM, else WinRM), waits up to 90 min for all
     servers, then deletes the copied files (dism.txt / dism_full.log stay).
+
+    App check: after a confirmed reboot the script waits up to 10 min until
+    the server's services run and its URL answers (CSV columns services,
+    checkurl; F5_Drain default W3SVC if installed). An F5 node that fails
+    stays out of the pool and the rest of its wave is skipped; in a
+    parallel wave a failure is ATTENTION and the run goes on.
+
+    Pre-flight: every run probes TCP 445, 135, 5985 (and the SQL port for
+    SQL_AG) on all servers, the F5 health file and the app check, and logs
+    an [Access] line per server. In a DRY RUN the blockers (SMB or SQL port
+    closed, status not readable, health file missing, app already failing)
+    are ATTENTION (exit code 3): run the dry run the day before a live run.
 
     Scheduled runs without a stored password: Install-StagedRebootTask.ps1
     (gMSA + scheduled task), see readme.txt section 6a.
@@ -264,6 +281,12 @@ param(
 #            -InstallOnly replaces Stage 2: no waves, no reboots - DISM
 #            installs this month's update (files from SCCM) on servers
 #            with no SCCM client or a failed SCCM install, all at once.
+#            App check after each confirmed reboot (services / URL from the
+#            CSV); an F5 node that fails it stays out of the pool and the
+#            rest of its wave is skipped.
+#            Stage 1 also probes the ports (445/135/5985/SQL), the F5 health
+#            file and the app check: in a dry run the blockers are ATTENTION
+#            (pre-flight check).
 # - Stage 4: Console / log summary
 # - Final  : alias map, sanitizer leak check, debug bundle zip (always runs)
 #
@@ -283,7 +306,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.14.0'
+$ScriptVersion = '2.15.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -340,6 +363,14 @@ $SccmDeferred              = New-Object System.Collections.Generic.List[string] 
 $InstallRelDir             = 'C$\Windows\Temp\StagedReboot-Install'   # -InstallOnly: update files + logs, under \\<server>\
 $InstallTimeoutMinutes     = 90        # -InstallOnly: max wait for DISM on all servers
 $InstallPollSeconds        = 30
+$AppCheckMinutes           = 10        # app check after a reboot: max wait for services / URL
+$AppCheckPollSeconds       = 15
+$ProbePorts                = @(       # pre-check access probe (every server); SQL port added for SQL_AG
+    [PSCustomObject]@{ Port = 445;  Name = 'SMB' }
+    [PSCustomObject]@{ Port = 135;  Name = 'RPC' }
+    [PSCustomObject]@{ Port = 5985; Name = 'WinRM' }
+)
+$AccessProblems            = New-Object System.Collections.Generic.List[string]   # pre-flight blockers (ATTENTION in a dry run)
 $RunCompleted              = $false
 $ExitCode                  = 0
 
@@ -788,6 +819,31 @@ function Test-TcpPort {
         catch { throw "Port $Port unreachable: $(Get-InnermostMessage $_.Exception)" }
         return [int]$Sw.ElapsedMilliseconds
     } finally { $Tcp.Close() }
+}
+
+# Opens TCP connections to many host/port pairs at once (items with Host and
+# Port). Returns a hashtable "host:port" -> $true (open) / $false. Never throws.
+function Test-TcpPorts {
+    param([object[]]$Targets, [int]$TimeoutMs = 2000)
+    $Result = @{}
+    $Open   = New-Object System.Collections.Generic.List[object]
+    foreach ($T in $Targets) {
+        $Key = "$($T.Host):$($T.Port)"
+        if ($Result.ContainsKey($Key)) { continue }
+        $Result[$Key] = $false
+        $Tcp = New-Object System.Net.Sockets.TcpClient
+        try { $Open.Add([PSCustomObject]@{ Key = $Key; Tcp = $Tcp; Async = $Tcp.BeginConnect([string]$T.Host, [int]$T.Port, $null, $null) }) }
+        catch { $Tcp.Close() }
+    }
+    $Deadline = (Get-Date).AddMilliseconds($TimeoutMs)
+    foreach ($O in $Open) {
+        $Wait = [int][math]::Max(0, ($Deadline - (Get-Date)).TotalMilliseconds)
+        try {
+            if ($O.Async.AsyncWaitHandle.WaitOne($Wait, $false)) { $O.Tcp.EndConnect($O.Async); $Result[$O.Key] = $true }
+        } catch {
+        } finally { $O.Tcp.Close() }
+    }
+    return $Result
 }
 
 # DNS resolution result WITHOUT the addresses (counts and timing only).
@@ -1708,6 +1764,16 @@ function Invoke-SqlQuery {
 }
 
 # replica_server_name is HOST or HOST\INSTANCE; short host names get the domain suffix.
+# Host and TCP port of a SQL instance for the pre-flight probe: "host,port",
+# or 1433 for a default instance. $null for a named instance ("host\name"),
+# whose port comes from the SQL Browser.
+function Get-SqlTcpTarget {
+    param([string]$Instance)
+    $H, $P = ($Instance -replace '^tcp:', '') -split ',', 2
+    if ($H -match '\\') { return $null }
+    return [PSCustomObject]@{ Host = $H; Port = $(if ($P) { [int]$P } else { 1433 }) }
+}
+
 function Resolve-SqlInstance {
     param([string]$Name)
     $HostPart, $InstancePart = $Name -split '\\', 2
@@ -2530,6 +2596,150 @@ function Invoke-InstallStage {
 }
 
 # ------------------------------------------------------------------------------
+# App check: after the reboot, do the server's services run and does its site
+# answer? Per server in the CSV (optional columns "services" - names separated
+# by | - and "checkurl"). F5_Drain servers without "services" check W3SVC
+# (IIS) when it is installed. Read-only. An F5 node that fails it is NOT put
+# back into the pool, and the rest of its wave is left alone.
+# ------------------------------------------------------------------------------
+function Test-HasAppCheck {
+    param($St)
+    return (@($St.AppServices).Count -gt 0) -or [bool]$St.AppUrl
+}
+
+# What is checked, for log lines.
+function Get-AppCheckText {
+    param($St)
+    $Parts = @()
+    foreach ($N in @($St.AppServices)) { $Parts += "$N$(if (@($St.AppOptional) -contains $N) { ' (if installed)' })" }
+    if ($St.AppUrl) { $Parts += "URL $($St.AppUrl)" }
+    return ($Parts -join ', ')
+}
+
+# Result of one check from what was read. Pure function.
+# $Found: objects with Name, State. $Optional: services that may be missing.
+function ConvertTo-AppHealth {
+    param([string[]]$Wanted, [string[]]$Optional, $Found, [string]$ServiceError, [string]$Url, $UrlCode, [string]$UrlError)
+    $Bad  = New-Object System.Collections.Generic.List[string]
+    $Good = New-Object System.Collections.Generic.List[string]
+    if (@($Wanted).Count -gt 0) {
+        if ($ServiceError) {
+            $Bad.Add("services not readable: $ServiceError")
+        } else {
+            foreach ($N in $Wanted) {
+                $S = @($Found | Where-Object { $_.Name -eq $N }) | Select-Object -First 1
+                if ($null -eq $S) {
+                    if (@($Optional) -contains $N) { $Good.Add("$N not installed") } else { $Bad.Add("$N not installed") }
+                } elseif ("$($S.State)" -ne 'Running') {
+                    $Bad.Add("$N $($S.State)")
+                } else {
+                    $Good.Add("$N Running")
+                }
+            }
+        }
+    }
+    if ($Url) {
+        # 401/403: the site answers and wants a login - it is up
+        if ($UrlError) { $Bad.Add("URL: $UrlError") }
+        elseif ((($UrlCode -ge 200) -and ($UrlCode -lt 400)) -or ($UrlCode -in @(401, 403))) { $Good.Add("URL $UrlCode") }
+        else { $Bad.Add("URL answered $UrlCode") }
+    }
+    if ($Bad.Count -gt 0) { return [PSCustomObject]@{ Ok = $false; Text = 'FAILED: ' + ($Bad -join ', ') } }
+    return [PSCustomObject]@{ Ok = $true; Text = 'OK: ' + ($Good -join ', ') }
+}
+
+# HTTP status code of a URL, asked from this host as the running account
+# (Windows authentication). Redirects are not followed (3xx = it answers).
+# Throws when there is no HTTP answer.
+function Get-UrlStatus {
+    param([string]$Url, [int]$TimeoutSec = 10)
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+    $Req = [System.Net.HttpWebRequest]::Create($Url)
+    $Req.Method                = 'GET'
+    $Req.Timeout               = $TimeoutSec * 1000
+    $Req.ReadWriteTimeout      = $TimeoutSec * 1000
+    $Req.AllowAutoRedirect     = $false
+    $Req.UseDefaultCredentials = $true
+    $Req.UserAgent             = 'Staged-Reboot app check'
+    $Resp = $null
+    try {
+        $Resp = $Req.GetResponse()
+        return [int]$Resp.StatusCode
+    } catch {
+        # 4xx/5xx come as a WebException that still carries the response
+        $E = $_.Exception
+        while ($null -ne $E -and $E -isnot [System.Net.WebException]) { $E = $E.InnerException }
+        if ($null -ne $E -and $null -ne $E.Response) { $Resp = $E.Response; return [int]$Resp.StatusCode }
+        throw
+    } finally {
+        if ($null -ne $Resp) { $Resp.Close() }
+    }
+}
+
+# One app check of a server. Never throws.
+function Get-AppHealth {
+    param([string]$Server, $St)
+    $Found = @(); $SvcError = ''; $Code = $null; $UrlError = ''
+    if (@($St.AppServices).Count -gt 0) {
+        $Cim = $null
+        try {
+            $Cim    = New-RemoteCimSession -Server $Server
+            $Filter = (@($St.AppServices) | ForEach-Object { "Name='$($_ -replace "'", '')'" }) -join ' OR '
+            $Found  = @(Get-CimInstance -CimSession $Cim -ClassName Win32_Service -Filter $Filter -ErrorAction Stop | ForEach-Object { [PSCustomObject]@{ Name = $_.Name; State = $_.State } })
+        } catch {
+            $SvcError = Get-InnermostMessage $_.Exception
+        } finally {
+            if ($null -ne $Cim) { Remove-CimSession -CimSession $Cim -ErrorAction SilentlyContinue }
+        }
+    }
+    if ($St.AppUrl) {
+        try { $Code = Get-UrlStatus -Url $St.AppUrl } catch { $UrlError = Get-InnermostMessage $_.Exception }
+    }
+    $R = ConvertTo-AppHealth -Wanted $St.AppServices -Optional $St.AppOptional -Found $Found -ServiceError $SvcError -Url $St.AppUrl -UrlCode $Code -UrlError $UrlError
+    Write-Log "[App][$Server] $($R.Text)" 'TRACE' -Code 'app.check'
+    return $R
+}
+
+# After a confirmed reboot: checks the given servers (all together) until the
+# app check passes, at most $AppCheckMinutes. Sets AppAfter / AppOk (and
+# Error on failure). Returns the servers that still fail.
+function Wait-AppHealthy {
+    param([string[]]$Servers)
+    $Left = New-Object System.Collections.Generic.List[string]
+    foreach ($S in $Servers) { if (Test-HasAppCheck $State[$S]) { $Left.Add($S) } }
+    if ($Left.Count -eq 0) { return @() }
+    $PrevServer = $Ctx.Server
+    Write-Log "[App] Checking $($Left.Count) server(s) after the reboot, up to $AppCheckMinutes min: $($Left -join ', ')" 'INFO' -Code 'app.wait'
+    $Deadline = (Get-Date).AddMinutes($AppCheckMinutes)
+    while ($true) {
+        foreach ($S in @($Left)) {
+            $Ctx.Server = $S
+            $St = $State[$S]
+            $R  = Get-AppHealth -Server $S -St $St
+            $St.AppAfter = $R.Text
+            if ($R.Ok) {
+                $St.AppOk = $true
+                Add-Timeline $St 'app.ok' $R.Text
+                Write-Log "[App][$S] $($R.Text)" 'INFO' -Code 'app.ok'
+                $null = $Left.Remove($S)
+            }
+        }
+        if ($Left.Count -eq 0 -or (Get-Date) -ge $Deadline) { break }
+        Start-Sleep -Seconds $AppCheckPollSeconds
+    }
+    foreach ($S in $Left) {
+        $Ctx.Server = $S
+        $St = $State[$S]
+        $St.AppOk = $false
+        if (-not $St.Error) { $St.Error = "App check $($St.AppAfter)" }
+        Add-Timeline $St 'app.failed' $St.AppAfter
+        Write-Log "[App][$S] App check $($St.AppAfter) - still failing $AppCheckMinutes min after the reboot." 'ERROR' -Code 'app.failed'
+    }
+    $Ctx.Server = $PrevServer
+    return @($Left)
+}
+
+# ------------------------------------------------------------------------------
 # Reboot
 # ------------------------------------------------------------------------------
 function Invoke-RemoteReboot {
@@ -2568,7 +2778,8 @@ function Invoke-Wave {
     $Mode = if ($Serial) { "$($Steps -join ' + '), one node at a time" } else { 'parallel' }
     Write-Log "=== Starting wave '$WaveName' ($($Servers.Count) server(s), $Mode)$(if ($Final) { ' - servers deferred while SCCM was installing' }) ===" 'INFO' -Code 'wave.start' -Data ([ordered]@{ servers = $Servers; mode = $Mode; final = [bool]$Final })
 
-    $Batch = @{}
+    $Batch    = @{}
+    $WaveStop = $null   # set when a node of a one-at-a-time wave fails its app check
     foreach ($Server in $Servers) {
         $Ctx.Server = $Server
         $St = $State[$Server]
@@ -2583,6 +2794,11 @@ function Invoke-Wave {
         if ($IsSql -and $script:SqlStopReason) {
             $St.Action = 'Skipped (SQL_AG stopped)'
             Write-Log "[SQL][$Server] SKIPPED - SQL_AG maintenance was stopped earlier in this run ($script:SqlStopReason). Nothing was changed on this node." 'WARN' -Code 'sql.skip.stopped'
+            continue
+        }
+        if ($WaveStop) {
+            $St.Action = 'Skipped (wave stopped)'
+            Write-Log "[Reboot][$Server] SKIPPED - this wave was stopped: $WaveStop. Nothing was changed on this server." 'WARN' -Code 'server.skip.wavestop'
             continue
         }
 
@@ -2667,6 +2883,7 @@ function Invoke-Wave {
         }
 
         if ($DryRun) {
+            if (Test-HasAppCheck $St) { Write-Log "[DRY-RUN][App][$Server] Would wait up to $AppCheckMinutes min after the reboot for: $(Get-AppCheckText $St)$(if ($Drained) { ' - only then back into the F5 pool' })." }
             if ($Drained) { Exit-F5Drain -Server $Server -St $St }
             if ($IsSql) { Write-Log "[DRY-RUN][SQL][$Server] Would wait for reboot, resume the cluster node and wait until all AGs are HEALTHY." }
             continue
@@ -2687,6 +2904,17 @@ function Invoke-Wave {
                     $script:SqlStopReason = "$Server rebooted but SQL/cluster did not return to healthy: $($_.Exception.Message)"
                     Write-Log "[SQL][$Server] No further SQL_AG node is touched in this run; the other waves continue." 'ERROR' -Code 'sql.stopped'
                 }
+            }
+            # App check: services / URL up again? If not, the node stays out of
+            # the F5 pool and no further node of this wave is touched.
+            if (@(Wait-AppHealthy -Servers @($Server)).Count -gt 0) {
+                $WaveStop = "$Server failed the app check after its reboot ($($St.AppAfter))"
+                if ($IsSql -and -not $script:SqlStopReason) { $script:SqlStopReason = $WaveStop }
+                if ($Drained) {
+                    Write-Log "[F5][$Server] NOT returned to the F5 pool: the app check failed. The health file stays renamed (.bak) - restore it by hand once the app works (readme section 12)." 'ERROR' -Code 'f5.kept.out'
+                    $Drained = $false
+                }
+                Write-Log "[$Server] The other nodes of wave '$WaveName' are not touched in this run; the other waves continue." 'ERROR' -Code 'wave.stopped'
             }
             if ($Drained) {
                 try { Exit-F5Drain -Server $Server -St $St }
@@ -2709,6 +2937,7 @@ function Invoke-Wave {
         Write-Log "Waiting for confirmed reboot of $($Batch.Count) server(s) in wave '$WaveName'..."
         Wait-ServersRebooted -Targets $Batch -TimeoutMinutes $RebootTimeoutMinutes
         foreach ($St in $Batch.Values) { $St.Action = 'Rebooted' }
+        $null = Wait-AppHealthy -Servers @($Batch.Keys)   # failures: ATTENTION, the run goes on
     } elseif (-not $Serial -and -not $DryRun) {
         Write-Log "No servers were rebooted in wave '$WaveName'."
     }
@@ -2865,8 +3094,8 @@ function Write-HtmlReport {
         & $Add "<tr class=wave><td colspan=$($Cols.Count)>$WaveNo. $(& $Enc $W) <span class=small>($($Members.Count) server$(if ($Members.Count -ne 1) { 's' }))</span>$Tag</td></tr>`n"
         foreach ($Server in $Members) {
             $R   = $ByServer[$Server]
-            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in @('Error', 'Skipped (reboot state unknown)', 'Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Skipped (SQL cluster check)', 'Skipped (SCCM busy)', 'Deferred (SCCM busy)', 'Skipped (locked by another run)', 'Not reached')) -or ($R.Action -like 'Install FAILED*') -or ($R.Action -like 'Install not applicable*') -or ($R.Action -like 'Install still running*') -or
-                   $R.BuildAttention -or $R.SqlAttention -or ($R.F5State -eq 'DRAINED')
+            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in @('Error', 'Skipped (reboot state unknown)', 'Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Skipped (SQL cluster check)', 'Skipped (SCCM busy)', 'Deferred (SCCM busy)', 'Skipped (locked by another run)', 'Skipped (wave stopped)', 'Not reached')) -or ($R.Action -like 'Install FAILED*') -or ($R.Action -like 'Install not applicable*') -or ($R.Action -like 'Install still running*') -or
+                   $R.BuildAttention -or $R.SqlAttention -or ($R.F5State -eq 'DRAINED') -or $R.AppAttention
             $RowClass = if ($Bad) { 'bad' } elseif ($R.Status -eq 'Rebooted') { 'good' } else { '' }
             $CheckClass = if ($R.BuildCheck -eq 'OK') { 'ok' } elseif ($R.BuildAttention) { 'badt' } else { 'warnt' }
             $Check = "<span class=$CheckClass>$(& $Enc $R.BuildCheck)</span>"
@@ -2878,6 +3107,7 @@ function Write-HtmlReport {
             if ($R.ClusterNodeState) { $Notes += "Cluster node: $($R.ClusterNodeState)" }
             if ($R.SqlAfter)         { $Notes += "SQL: $($R.SqlAfter)" }
             if ($R.SccmAfter -and $R.SccmAfter -ne 'SCCM: no missing updates') { $Notes += $R.SccmAfter }
+            if ($R.AppAfter)         { $Notes += "App: $($R.AppAfter)" } elseif ($R.AppBefore -like 'FAILED*') { $Notes += "App (before): $($R.AppBefore)" }
             if ($R.Error)            { $Notes += "Error: $($R.Error)" }
             $StatusClass = if ($R.Status -eq 'Rebooted') { 'ok' } elseif ($R.Status -in @('Unreachable', 'NOT REBOOTED')) { 'badt' } else { '' }
             $Cells = @("<b class=nw>$(& $Enc $R.Alias)</b>")
@@ -3077,6 +3307,19 @@ try {
         $SqlInstance = if ($HasSqlInstanceColumn) { "$($Row.sqlinstance)".Trim() } else { '' }
         $SqlInstance = if ($SqlInstance) { Resolve-SqlInstance $SqlInstance } else { $Server }
 
+        # App check after the reboot: optional columns services (| separated,
+        # "none" = off) and checkurl. Default for F5_Drain: W3SVC if installed.
+        $RawSvc  = if ($Columns -contains 'services') { "$($Row.services)".Trim() } else { '' }
+        $AppSvc  = @($RawSvc -split '[|;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne 'none' })
+        $AppOpt  = @()
+        if (-not $RawSvc -and $WaveName -like $F5WaveTag) { $AppSvc = @('W3SVC'); $AppOpt = @('W3SVC') }
+        $AppUrl  = if ($Columns -contains 'checkurl') { "$($Row.checkurl)".Trim() } else { '' }
+        if ($AppUrl) {
+            if ($AppUrl -notmatch '^https?://[^/]') { Stop-Run "CSV line ${RowNo}: checkurl must start with http:// or https:// and a host name. Nothing was changed." }
+            $UrlHost = ([uri]$AppUrl).Host
+            if (-not (Test-IsIpAddress $UrlHost)) { $null = Register-HostAlias -Name $UrlHost }
+        }
+
         $State[$Server] = [PSCustomObject]@{
             Server       = $Server
             Alias        = $AliasByName[$Server]
@@ -3093,6 +3336,14 @@ try {
             SqlTouched   = $false   # an AG was failed over from this node
             SccmBefore   = ''       # SCCM client state at the pre-check (text)
             SccmState    = ''       # ... as Busy / Error / Ready / NoClient / Unknown
+            AppServices  = $AppSvc  # app check (see Get-AppHealth)
+            AppOptional  = $AppOpt
+            AppUrl       = $AppUrl
+            AppBefore    = ''       # app check result at the pre-check
+            AppAfter     = ''       # ... after the reboot
+            AppOk        = $null    # $false = failed after the reboot
+            F5Before     = ''       # health file at the pre-check: InPool / DRAINED / NoHealthFile / BOTH
+            Access       = ''       # pre-check access probe, one line
             Timing       = [ordered]@{}
             Timeline     = New-Object System.Collections.Generic.List[object]
             LastPoll     = ''
@@ -3261,6 +3512,8 @@ try {
         Write-Host "  INSTALL ONLY: this month's update on servers with no SCCM client or a failed SCCM install, when their build is behind. NO reboots."
     } else {
         Write-Host "  Reboot: $(if ($ForceRebootAll) { 'ALL servers (-RebootAll)' } else { 'only servers with a pending reboot' })"
+        $AppChecked = @($State.Values | Where-Object { Test-HasAppCheck $_ }).Count
+        if ($AppChecked) { Write-Host "  App check after the reboot: $AppChecked server(s) (services / URL, up to $AppCheckMinutes min; an F5 node that fails stays out of the pool)" }
     }
     Write-Host ""
 
@@ -3297,6 +3550,17 @@ try {
     Write-Log "=== STAGE 1: Pre-Check for $($State.Count) target server(s) ==="
     $PreData = @{}
     $PreSql  = @{}
+    # Access probe, all servers at once: the TCP ports this script uses.
+    # With the lines below it makes a dry run the pre-flight check.
+    $Probe = New-Object System.Collections.Generic.List[object]
+    foreach ($Server in @($State.Keys)) {
+        foreach ($P in $ProbePorts) { $Probe.Add([PSCustomObject]@{ Host = $Server; Port = $P.Port }) }
+        if ($State[$Server].Wave -like $SqlWaveTag -and -not $InstallOnly) {
+            $SqlT = Get-SqlTcpTarget $State[$Server].SqlInstance
+            if ($SqlT) { $Probe.Add($SqlT) }
+        }
+    }
+    $PortOpen = Invoke-Timed "access probe ($($Probe.Count) TCP ports)" { Test-TcpPorts -Targets $Probe.ToArray() -TimeoutMs 2000 }
     foreach ($Server in @($State.Keys)) {
         $Ctx.Server = $Server
         $St = $State[$Server]
@@ -3311,6 +3575,17 @@ try {
             $St.SccmBefore = $Sccm.Text
             $St.SccmState  = $Sccm.State
             if ($Sccm.State -ne 'Ready') { Write-Log "[Pre-Check][$Server] $($Sccm.Text)" $(if ($Sccm.State -eq 'NoClient') { 'INFO' } else { 'WARN' }) -Code 'precheck.sccm' }
+            if ($St.Wave -like $F5WaveTag -and -not $InstallOnly) {
+                $F5P = Get-F5Paths -Server $Server
+                $HasH = Test-Path -LiteralPath $F5P.Health
+                $HasB = Test-Path -LiteralPath $F5P.Backup
+                $St.F5Before = if ($HasH -and $HasB) { 'BOTH' } elseif ($HasH) { 'InPool' } elseif ($HasB) { 'DRAINED' } else { 'NoHealthFile' }
+            }
+            if ((Test-HasAppCheck $St) -and -not $InstallOnly) {
+                $App = Get-AppHealth -Server $Server -St $St
+                $St.AppBefore = $App.Text
+                Write-Log "[Pre-Check][$Server] App check ($(Get-AppCheckText $St)): $($App.Text)" $(if ($App.Ok) { 'DEBUG' } else { 'WARN' }) -Code 'precheck.app'
+            }
             if ($St.Wave -like $SqlWaveTag -and -not $InstallOnly) {
                 $PreSql[$Server] = Get-SqlAgSummary -Instance $St.SqlInstance
                 $Level = if ($PreSql[$Server].AllHealthy) { 'INFO' } else { 'WARN' }
@@ -3323,6 +3598,51 @@ try {
         }
     }
     $Ctx.Server = ''
+
+    # Access per server: what this host can reach, and what would stop the
+    # script on it. Blockers are ATTENTION in a dry run (the pre-flight check).
+    $Blocked = @{}
+    foreach ($Server in @($State.Keys)) {
+        $Ctx.Server = $Server
+        $St    = $State[$Server]
+        $Pre   = $PreData[$Server]
+        $Parts = @()
+        $Bad   = @()
+        foreach ($P in $ProbePorts) {
+            $Ok = [bool]$PortOpen["$($Server):$($P.Port)"]
+            $Parts += "$($P.Name) $(if ($Ok) { 'ok' } else { 'BLOCKED' })"
+            if (-not $Ok) { $Blocked[$P.Name] = 1 + [int]$Blocked[$P.Name] }
+        }
+        if (-not $PortOpen["$($Server):445"]) { $Bad += 'SMB (TCP 445) not reachable - nothing can be done on this server' }
+        elseif ($null -eq $Pre) { $Bad += 'status not readable (see the pre-check error)' }
+        if ($St.Wave -like $SqlWaveTag -and -not $InstallOnly) {
+            $SqlT = Get-SqlTcpTarget $St.SqlInstance
+            if ($SqlT) {
+                $Ok = [bool]$PortOpen["$($SqlT.Host):$($SqlT.Port)"]
+                $Parts += "SQL $($SqlT.Port) $(if ($Ok) { 'ok' } else { 'BLOCKED' })"
+                if (-not $Ok) { $Bad += "SQL port TCP $($SqlT.Port) not reachable - this SQL_AG node would be skipped"; $Blocked['SQL'] = 1 + [int]$Blocked['SQL'] }
+            } else { $Parts += 'SQL named instance (port not probed)' }
+        }
+        if ($null -ne $Pre) {
+            $Parts += "build via $($Pre.BuildSource)"
+            if ($null -eq $Pre.NeedsReboot) { $Bad += 'pending reboot not readable (Remote Registry, WinRM and WMI failed)' }
+        }
+        if ($St.F5Before) {
+            $Parts += "F5 file $($St.F5Before)"
+            if ($St.F5Before -eq 'NoHealthFile') { $Bad += "F5 health file not found ($F5HealthRelPath) - would be rebooted WITHOUT drain" }
+            if ($St.F5Before -eq 'BOTH') { $Bad += 'F5 health file AND its .bak exist - fix by hand first' }
+        }
+        if ($St.AppBefore) {
+            $Parts += "app $($St.AppBefore)"
+            if ($St.AppBefore -like 'FAILED*') { $Bad += "app check already fails before the reboot ($($St.AppBefore))" }
+        }
+        $St.Access = $Parts -join ', '
+        foreach ($B in $Bad) { $AccessProblems.Add("$Server`: $B") }
+        Write-Log "[Access][$Server] $($St.Access)$(if ($Bad.Count) { ' | ' + ($Bad -join ' | ') })" $(if ($Bad.Count) { 'WARN' } else { 'DEBUG' }) -Code 'precheck.access'
+    }
+    $Ctx.Server = ''
+    $BadServers = @($State.Keys | Where-Object { $AccessProblems -like "$_`: *" }).Count
+    Write-Log "Access from this host: $($State.Count - $BadServers) of $($State.Count) server(s) without a blocker$(if ($Blocked.Count) { '; blocked: ' + ((@($Blocked.Keys | Sort-Object) | ForEach-Object { "$_ on $($Blocked[$_])" }) -join ', ') })." $(if ($BadServers) { 'WARN' } else { 'INFO' }) -Code 'precheck.access.summary'
 
     # Run lock: mark every reachable server as worked on by this run (LIVE),
     # or show which ones another run holds (both modes)
@@ -3532,6 +3852,10 @@ try {
             AgResyncSeconds        = $T['AgResyncSeconds']
             SccmBefore             = $St.SccmBefore
             SccmAfter              = $SccmAfter
+            AppBefore              = $St.AppBefore
+            AppAfter               = $St.AppAfter
+            AppAttention           = ($St.AppOk -eq $false)
+            Access                 = $St.Access
             Error                  = (@($St.Error, $PostError) | Where-Object { $_ }) -join ' | '
         }
     })
@@ -3619,6 +3943,9 @@ try {
     $SqlSkipped   = @($Summary | Where-Object { $_.Action -in @('Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Skipped (SQL cluster check)') })
     $SccmSkipped  = @($Summary | Where-Object { $_.Action -in @('Skipped (SCCM busy)', 'Deferred (SCCM busy)') })
     $LockSkipped  = @($Summary | Where-Object { $_.Action -eq 'Skipped (locked by another run)' })
+    $AppProblems  = @($Summary | Where-Object { $_.AppAttention -eq $true })
+    $WaveStopped  = @($Summary | Where-Object { $_.Action -eq 'Skipped (wave stopped)' })
+    $PreFlightBad = if ($DryRun) { @($AccessProblems) } else { @() }   # live: their effects are listed anyway
     $Installed    = @($Summary | Where-Object { $_.Action -like 'Installed*' }).Count
     $InstallBad   = @($Summary | Where-Object { $_.Action -like 'Install FAILED*' -or $_.Action -like 'Install not applicable*' -or $_.Action -like 'Install still running*' })
     $Errors       = @($Summary | Where-Object { $_.Action -eq 'Error' }).Count
@@ -3629,7 +3956,7 @@ try {
     $BuildOk       = @($Summary | Where-Object { $_.BuildCheck -eq 'OK' }).Count
     $BuildProblems = @($Summary | Where-Object { $_.BuildAttention -eq $true })
 
-    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count -or $SccmSkipped.Count -or $LockSkipped.Count -or $InstallBad.Count
+    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count -or $SccmSkipped.Count -or $LockSkipped.Count -or $InstallBad.Count -or $AppProblems.Count -or $WaveStopped.Count -or $PreFlightBad.Count
 
     # Per-server timelines (debug log only)
     foreach ($St in $State.Values) {
@@ -3659,6 +3986,9 @@ try {
     Write-Log "  Not reached (run aborted)      : $NotReached"
     Write-Log "  Still flagged pending reboot   : $StillPending"
     Write-Log "  F5 nodes still DRAINED         : $($StillDrained.Count)"
+    Write-Log "  App check FAILED after reboot  : $($AppProblems.Count)"
+    Write-Log "  Skipped (wave stopped)         : $($WaveStopped.Count)"
+    if ($DryRun) { Write-Log "  Pre-flight blockers            : $($PreFlightBad.Count)" }
     Write-Log "  SQL nodes needing attention    : $($SqlProblems.Count)"
     Write-Log "  Latest build installed (OK)    : $BuildOk  (baseline: $(if ($ExpectedBuilds.Count -gt 0) { 'expected builds file' } else { 'newest build in this run' }))"
     Write-Log "  Build BEHIND / not verified    : $($BuildProblems.Count)"
@@ -3694,6 +4024,13 @@ try {
     foreach ($S in @($Summary | Where-Object { $_.Status -in @('Unreachable', 'NOT REBOOTED') -or $_.Action -eq 'Error' })) {
         $Attention.Add("$($S.Server): $($S.Status), action $($S.Action)$(if ($S.Error) { " - $($S.Error)" })")
     }
+    foreach ($S in $AppProblems) {
+        $Attention.Add("App $($S.Server): $($S.AppAfter)$(if ($S.F5State -eq 'DRAINED') { ' - kept OUT of the F5 pool' })")
+    }
+    if ($WaveStopped.Count -gt 0) {
+        $Attention.Add("Not rebooted (their wave stopped after an app check failure): $(($WaveStopped | ForEach-Object { $_.Server }) -join ', ')")
+    }
+    foreach ($P in $PreFlightBad) { $Attention.Add("Pre-flight $P") }
     foreach ($P in @($ClusterLayoutProblems)) { if ($P) { $Attention.Add("SQL cluster: $P") } }
     if ($AbortReason) { $Attention.Add("Run aborted: $AbortReason") }
     foreach ($A in $Attention) { Write-Log "  !! $A" 'ERROR' }
@@ -3717,6 +4054,9 @@ try {
         'Build needs attention'      = @{ N = $BuildProblems.Count; Warn = $true }
         'SQL needs attention'        = @{ N = $SqlProblems.Count; Warn = $true }
         'F5 still drained'           = @{ N = $StillDrained.Count; Warn = $true }
+        'App check failed'           = @{ N = $AppProblems.Count; Warn = $true }
+        'Skipped - wave stopped'     = @{ N = $WaveStopped.Count; Warn = $true }
+        'Pre-flight blockers'        = @{ N = $PreFlightBad.Count; Warn = $true }
     }
     foreach ($Html in @(@{ Path = $HtmlReportPath; Sanitize = $false }, @{ Path = $BundleHtmlPath; Sanitize = $true })) {
         try {

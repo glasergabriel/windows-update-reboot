@@ -16,6 +16,7 @@ CONTENTS
   6b. Installing the update where SCCM does not (-InstallOnly)
   7.  What happens in each wave type
   7a. Build check - is the latest update installed?
+  7b. App check after the reboot
   8.  Safety features
   9.  Output: reports, logs, debug bundle
   10. Exit codes
@@ -208,6 +209,15 @@ Columns
   sqlinstance  OPTIONAL column. Only for servers in a SQL_AG wave whose SQL
                instance is a named instance, e.g. sql-02\PROD. Leave empty
                for the default instance.
+  services     OPTIONAL column. App check after the reboot (section 7b):
+               Windows services that must be Running, names separated by
+               |, e.g. W3SVC|MyAppSvc. "none" = no service check. Empty:
+               W3SVC (IIS, only if installed) for F5_Drain waves, nothing
+               for the others.
+  checkurl     OPTIONAL column. App check after the reboot: a URL that
+               must answer, e.g. http://web-01/health. Asked from the
+               admin host as the running account; 2xx, 3xx, 401 and 403
+               count as up.
 
 Wave type, by the wave name (upper/lower case does not matter)
   contains F5_Drain   one server at a time, removed from the F5 pool first
@@ -314,6 +324,16 @@ Fixed inside the script
 6. HOW TO RUN IT
 ------------------------------------------------------------------------------
 Open PowerShell as administrator on the admin host.
+
+0) The day before a live run: the dry run below IS the pre-flight check.
+   It tests from this host, on every server, TCP 445 (SMB), 135 (RPC/WMI),
+   5985 (WinRM) and the SQL port of SQL_AG nodes, the F5 health file and
+   the app check, and shows one [Access] line per server. Anything that
+   would stop the script on a server (SMB or SQL port closed, status not
+   readable, F5 health file missing, app check already failing) is listed
+   as "!! Pre-flight ..." and the dry run ends with exit code 3. WinRM or
+   RPC closed alone is shown but is no blocker (the script has fallbacks).
+   Give the blocked ports to the firewall team in time.
 
 1) Dry run - ALWAYS FIRST. Changes nothing. Shows the plan, checks every
    server, reads SQL/cluster state and logs which AG would fail over where.
@@ -475,6 +495,8 @@ Before every server: a fresh status check. If it does not need a reboot
 Normal wave (parallel)
   1. Reboot command to every server of the wave.
   2. Wait until every one of them has a new boot time.
+  2b. App check for servers that have one (section 7b); a failure is
+     ATTENTION, the run goes on.
   3. Next wave. If one server fails to get the reboot command, the others
      continue. If any server is not confirmed within RebootTimeoutMinutes,
      the run stops.
@@ -483,6 +505,9 @@ F5_Drain wave (one at a time)
   1. Rename health.txt -> health.txt.bak (the F5 takes the node out).
   2. Wait F5DrainSeconds for open connections to finish.
   3. Reboot, wait for a confirmed new boot time.
+  3b. App check (section 7b): W3SVC / services / URL up again. If not
+     within 10 min: the node stays OUT of the pool and the rest of the
+     wave is skipped.
   4. Rename health.txt.bak -> health.txt (node back in the pool).
   5. Wait F5MonitorSettleSeconds, then the next node.
   Special cases: health.txt missing -> rebooted without drain (warning).
@@ -640,6 +665,36 @@ servers really moved to a new build in this run.
 
 
 ------------------------------------------------------------------------------
+7b. APP CHECK AFTER THE REBOOT
+------------------------------------------------------------------------------
+A new boot time says the server is back, not that the application runs.
+After a confirmed reboot the script therefore checks, every 15 s for up to
+10 min, that:
+  * every service in the CSV column services is Running (over WMI/DCOM,
+    else WinRM), and
+  * the URL in the CSV column checkurl answers (from the admin host, as the
+    running account, Windows authentication, 10 s timeout, redirects not
+    followed): 2xx, 3xx, 401 and 403 count as up; 404, 5xx and no answer
+    as down.
+F5_Drain servers without a services value check W3SVC (IIS) if it is
+installed. Other servers are only checked when their row has a value.
+
+When it passes: the node goes back into the F5 pool (F5 waves), and the
+wave goes on. Report column AppAfter "OK: W3SVC Running, URL 200".
+
+When it still fails after 10 min:
+  * F5_Drain wave: the node is NOT put back into the pool (health.txt
+    stays renamed to health.txt.bak) and the other nodes of that wave are
+    not touched ("Skipped (wave stopped)") - the pool never loses a second
+    node. The other waves run. Restore the health file by hand once the
+    app works (section 12).
+  * SQL_AG wave: as an error after a change - no further SQL_AG node.
+  * Normal wave: listed under ATTENTION, the run goes on.
+The pre-check runs the same check once (column AppBefore); in a dry run a
+check that already fails is a pre-flight blocker.
+
+
+------------------------------------------------------------------------------
 8. SAFETY FEATURES
 ------------------------------------------------------------------------------
   * SQL cluster check after the pre-check, before any reboot: every node of
@@ -663,6 +718,11 @@ servers really moved to a new build in this run.
     them with their own wave's rules (F5 drain, SQL failover). Still busy
     after 30 min: "Skipped (SCCM busy)", ATTENTION. No SCCM client or the
     client not readable: the reboot goes on as before (logged).
+  * App check after every reboot that has one (section 7b): an F5 node
+    whose app does not come up stays out of the pool, and no further node
+    of that wave is taken out.
+  * Pre-flight: the dry run lists every server the script could not work
+    on (ports, health file, app check) as ATTENTION (section 6, step 0).
   * Dry run unless -Live is given. A live run asks you to type REBOOT in
     capitals; anything else aborts. -Force is required when unattended.
   * The plan (waves and servers, in run order) is shown before anything
@@ -757,8 +817,8 @@ What the debug log records
   3   Finished, but ATTENTION REQUIRED (see the summary: a server not
       rebooted / unreachable / error, an F5 node still drained, a SQL node
       not healthy, a build BEHIND / NO BASELINE / not readable, an
-      -InstallOnly install failed or not finished, or the run was aborted
-      midway)
+      -InstallOnly install failed or not finished, an app check failed,
+      a pre-flight blocker in a dry run, or the run was aborted midway)
 
 
 ------------------------------------------------------------------------------
@@ -774,6 +834,9 @@ What the debug log records
                                Skipped (SCCM busy) | Deferred (SCCM busy)
                                (the run ended before the second try) |
                                Skipped (locked by another run) |
+                               Skipped (wave stopped) (an earlier node
+                               of this one-at-a-time wave failed its
+                               app check) |
                                Error | Not reached (run aborted before this
                                server) | DryRun (simulated) |
                                -InstallOnly: Installed ... | Install
@@ -804,6 +867,14 @@ What the debug log records
                                0x80240017, WaitServiceWindow), SCCM reboot
                                pending, "no SCCM client". A BEHIND build
                                shows SccmAfter in the ATTENTION list.
+  AppBefore, AppAfter          App check (section 7b) at the pre-check /
+                               after the reboot: "OK: W3SVC Running, URL
+                               200" or "FAILED: ...". Empty = no check.
+  AppAttention                 True if the app check failed after the
+                               reboot.
+  Access                       Pre-check probe from the admin host: SMB,
+                               RPC, WinRM (and SQL port) ok/BLOCKED, how
+                               the build was read, F5 file, app check.
   Error                        error text, if any
 
 
@@ -814,6 +885,9 @@ First look at the console summary and at Reboot_Summary_Report.csv
 (LOCAL_ONLY_real_names). Every "!!" line names what needs fixing.
 
 F5 node still DRAINED (health.txt.bak present, health.txt missing)
+  After an app check failure: first make the app work (AppAfter in the
+  report says what failed), then restore the file, then reboot the
+  skipped nodes of that wave (a CSV with only them).
   Rename-Item \\<server>\C$\inetpub\wwwroot\health.txt.bak -NewName health.txt
   If BOTH files exist, the script will not touch the node: delete or merge
   them by hand first.
@@ -898,6 +972,9 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
     (<package source>\<ContentUniqueID>\<file>), DISM with the month's
     .msu (checkpoint updates), and starting DISM over DCOM / WinRM. Do the
     first live -InstallOnly run on one non-critical server.
+  * The app check (services, URL) has been tested against fake servers and
+    a local test web server only. Check the AppBefore column of the first
+    dry run: every server with a check should show "OK: ...".
   * Tested with dry runs under Windows PowerShell 5.1 (fake servers, local
     SQL Express, F5 health file). A live reboot, AG failover and cluster
     pause/resume have not been tested in a lab - do the first live run on
@@ -907,6 +984,13 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.15.0 App check after the reboot (section 7b): services (CSV column
+         services; W3SVC by default in F5_Drain waves) and a URL (column
+         checkurl) must be up within 10 min. An F5 node that fails stays
+         out of the pool and the rest of its wave is skipped. Pre-flight
+         (section 6, step 0): every run probes TCP 445/135/5985 and the
+         SQL port, the F5 health file and the app check per server
+         (report column Access); in a dry run the blockers are ATTENTION.
   2.14.0 -InstallOnly (section 6b): installs the month's update with DISM
          on servers with no SCCM client or a failed SCCM install, from
          the files in the SCCM package source; never reboots - the normal

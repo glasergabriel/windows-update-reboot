@@ -267,6 +267,18 @@ reboots; the normal run reboots them later). See readme.txt section 6b.
 
 
 ------------------------------------------------------------------------------
+11. App check + pre-flight (2.15.0)                              [BEFORE LIVE]
+------------------------------------------------------------------------------
+  [ ] Add the optional columns services / checkurl to the waves CSVs where
+      a server has its own app service or a health URL (readme section 4).
+      F5_Drain servers check W3SVC by default - nothing to add for that.
+  [ ] Day before each live run: dry run = pre-flight. Exit code 3 with
+      "!! Pre-flight ..." lines = something to fix first (firewall, health
+      file, app). Check the AppBefore column: every checked server "OK".
+  [ ] First live run with F5 waves: watch the [App] lines after each node.
+
+
+------------------------------------------------------------------------------
 Open on the script side (Claude, later)
 ------------------------------------------------------------------------------
   * Faster status checks: reuse one WinRM / event log connection per server

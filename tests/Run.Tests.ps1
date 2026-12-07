@@ -19,7 +19,7 @@ $Csv = Join-Path $Work 'waves.csv'
 
 # Runs the copy with the given T_* variables. Returns exit code, report rows by server, log text, console text.
 function Invoke-TestRun {
-    param([string]$Name, [hashtable]$Env = @{}, [string]$Extra = '-Live -Force', [scriptblock]$Before)
+    param([string]$Name, [hashtable]$Env = @{}, [string]$Extra = '-Live -Force', [scriptblock]$Before, [string]$CsvFile = $Csv)
     $Out  = Join-Path $Work "out_$Name"
     $Lock = Join-Path $Work "lock_$Name"
     $null = New-Item -Path $Out, $Lock -ItemType Directory -Force
@@ -27,7 +27,7 @@ function Invoke-TestRun {
     foreach ($K in $Vars.Keys) { Set-Item -Path "Env:$K" -Value $Vars[$K] }
     if ($Before) { & $Before $Lock }
     try {
-        $Console = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '$Copy' -CsvPath '$Csv' -OutputDir '$Out' -LogLevel Debug $Extra; exit `$LASTEXITCODE" 2>&1 | Out-String
+        $Console = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '$Copy' -CsvPath '$CsvFile' -OutputDir '$Out' -LogLevel Debug $Extra; exit `$LASTEXITCODE" 2>&1 | Out-String
         $Code = $LASTEXITCODE
     } finally {
         foreach ($K in $Vars.Keys) { Remove-Item -Path "Env:$K" -ErrorAction SilentlyContinue }
@@ -40,7 +40,7 @@ function Invoke-TestRun {
     [System.IO.File]::WriteAllText((Join-Path $Work "console_$Name.txt"), $Console)
     return [PSCustomObject]@{ Code = $Code; Rows = $Rows; Log = $Log; Console = $Console; LockDir = $Lock; MailFile = $Vars.T_MAILFILE }
 }
-function Get-Actions { param($R) (@('web-01', 'web-02', 'sql-01', 'sql-02') | ForEach-Object { "$_=$($R.Rows[$_].Action)" }) -join ', ' }
+function Get-Actions { param($R, [string[]]$Names = @('web-01', 'web-02', 'sql-01', 'sql-02')) ($Names | ForEach-Object { "$_=$($R.Rows[$_].Action)" }) -join ', ' }
 
 Write-Host '=== Normal LIVE run'
 $R = Invoke-TestRun 'basic'
@@ -53,6 +53,7 @@ Write-Host '=== Dry run'
 $R = Invoke-TestRun 'dryrun' -Extra ''
 Assert-That (@($R.Rows.Values | Where-Object { $_.Action -eq 'DryRun (simulated)' }).Count -eq 4) 'all 4 simulated' (Get-Actions $R)
 Assert-That ($R.Log -match 'lock\.taken' -eq $false -and @(Get-ChildItem -LiteralPath $R.LockDir -File).Count -eq 0) 'no run markers written'
+Assert-That ($R.Code -eq 0) 'clean dry run: exit code 0 (no pre-flight blocker)' "exit $($R.Code)"
 
 Write-Host '=== SQL error before any change'
 $R = Invoke-TestRun 'sql-untouched' @{ T_SQL = 'untouched' }
@@ -99,7 +100,7 @@ Assert-That ($Mail -and $Mail.Subject -notmatch 'web-|sql-|corp\.example') 'subj
 Write-Host '=== -InstallOnly (no SCCM client / SCCM error)'
 $Msu = Join-Path $Work 'windows11.0-kb5099999-x64.msu'
 'fake update' | Set-Content -LiteralPath $Msu -Encoding Ascii
-$Builds = Join-Path $Work 'expected_builds.csv'
+$Builds = Join-Path $Work 'install_builds.csv'   # not expected_builds.csv: the script would pick that up in later tests
 @('os,build,kb,released,files', "Windows Server 2025,26100.40000,KB5099999,2026-12-08,`"$Msu`"") | Set-Content -LiteralPath $Builds -Encoding Ascii
 $InstallEnv = @{ T_NOPENDING = '1'; T_SCCMNOCLIENT = 'web-01'; T_SCCMERROR = 'web-02'; T_INSTALLFAIL = 'web-02' }
 $R = Invoke-TestRun 'install' $InstallEnv -Extra "-Live -Force -InstallOnly -ExpectedBuildsPath '$Builds'"
@@ -120,6 +121,33 @@ $Old = Join-Path $Work 'expected_builds_old.csv'
 @('os,build,kb,released', 'Windows Server 2025,26100.40000,KB5099999,2026-12-08') | Set-Content -LiteralPath $Old -Encoding Ascii
 $R = Invoke-TestRun 'install-nofiles' $InstallEnv -Extra "-Live -Force -InstallOnly -ExpectedBuildsPath '$Old'"
 Assert-That ($R.Code -ne 0 -and $R.Console -match 'Update-ExpectedBuilds' -and $R.Console -notmatch 'TEST: INSTALL') 'stops before any change and names Update-ExpectedBuilds.ps1' "exit $($R.Code)"
+
+# F5 wave + app check: web-01, web-02 in one F5_Drain wave, app-01 after it
+$F5Csv = Join-Path $Work 'f5_waves.csv'
+@('servername,wave,checkurl', 'web-01,Wave1_F5_Drain,', 'web-02,Wave1_F5_Drain,', 'app-01,Wave2_App,http://app-01/health') | Set-Content -LiteralPath $F5Csv -Encoding Ascii
+$F5Setup = { param($Lock) foreach ($N in 'web-01', 'web-02') { $null = New-Item -Path (Join-Path $env:T_F5DIR $N) -ItemType Directory -Force; 'ok' | Set-Content -LiteralPath (Join-Path $env:T_F5DIR "$N\health.txt") } }
+$F5Extra = '-Live -Force -F5DrainSeconds 0 -F5MonitorSettleSeconds 0'
+
+Write-Host '=== App check passes: F5 nodes back in the pool'
+$R = Invoke-TestRun 'app-ok' @{ T_F5DIR = (Join-Path $Work 'f5_app-ok') } -Extra $F5Extra -CsvFile $F5Csv -Before $F5Setup
+Assert-That (@($R.Rows.Values | Where-Object { $_.Status -eq 'Rebooted' }).Count -eq 3) 'all 3 rebooted' (Get-Actions $R @('web-01', 'web-02', 'app-01'))
+Assert-That ($R.Rows['web-01'].F5State -eq 'InPool' -and $R.Rows['web-02'].F5State -eq 'InPool' -and $R.Rows['web-01'].AppAfter -like 'OK*' -and $R.Rows['app-01'].AppAfter -like 'OK*') 'F5 nodes InPool, app check OK'
+Assert-That ($R.Code -eq 0) 'exit code 0' "exit $($R.Code)"
+
+Write-Host '=== App check fails on the first F5 node'
+$R = Invoke-TestRun 'app-fail' @{ T_F5DIR = (Join-Path $Work 'f5_app-fail'); T_APPFAIL = 'web-01' } -Extra $F5Extra -CsvFile $F5Csv -Before $F5Setup
+Assert-That ($R.Rows['web-01'].Status -eq 'Rebooted' -and $R.Rows['web-01'].F5State -eq 'DRAINED' -and $R.Rows['web-01'].AppAfter -like 'FAILED*') 'failing node rebooted but kept OUT of the pool' "$($R.Rows['web-01'].F5State) / $($R.Rows['web-01'].AppAfter)"
+Assert-That ($R.Rows['web-02'].Action -eq 'Skipped (wave stopped)' -and $R.Rows['web-02'].F5State -eq 'InPool') 'next F5 node not touched' (Get-Actions $R @('web-01', 'web-02', 'app-01'))
+Assert-That ($R.Rows['app-01'].Status -eq 'Rebooted') 'the next wave still runs'
+Assert-That ($R.Code -eq 3 -and $R.Console -match 'App .*FAILED.*kept OUT of the F5 pool') 'exit 3, ATTENTION names the app check' "exit $($R.Code)"
+
+Write-Host '=== Pre-flight in a dry run'
+$R = Invoke-TestRun 'preflight' @{ T_BLOCKED = 'sql-01:1433,web-02:5985' } -Extra ''
+Assert-That ($R.Code -eq 3 -and $R.Console -match 'Pre-flight sql-01.*SQL port TCP 1433') 'blocked SQL port = ATTENTION in the dry run' "exit $($R.Code)"
+Assert-That ($R.Console -notmatch 'Pre-flight web-02' -and $R.Log -match 'WinRM BLOCKED') 'WinRM blocked alone is shown, not a blocker'
+Assert-That ($R.Rows['sql-01'].Access -match 'SQL 1433 BLOCKED') 'report column Access' $R.Rows['sql-01'].Access
+$R = Invoke-TestRun 'preflight-app' @{ T_F5DIR = (Join-Path $Work 'f5_pre'); T_APPFAIL = 'web-02'; T_APPFAILBEFORE = '1' } -Extra '' -CsvFile $F5Csv -Before { param($Lock) $null = New-Item -Path (Join-Path $env:T_F5DIR 'web-02') -ItemType Directory -Force; 'ok' | Set-Content -LiteralPath (Join-Path $env:T_F5DIR 'web-02\health.txt') }
+Assert-That ($R.Console -match 'Pre-flight web-01.*F5 health file not found' -and $R.Console -match 'Pre-flight web-02.*app check already fails') 'missing health file and failing app found in the dry run'
 
 if ($global:TestResults.Failed -eq 0) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }
 else { Write-Host "  Test files kept for review: $Work" -ForegroundColor Yellow }

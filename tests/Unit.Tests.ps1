@@ -154,3 +154,62 @@ $P = @(Select-DismPackages -Files @('\\s\a\windows11.0-kb5043080-x64.msu', '\\s\
 Assert-That ($P.Count -eq 1 -and $P[0] -eq 'windows11.0-kb5099999-x64.msu') 'checkpoint .msu files: only the KB one is passed to DISM' ($P -join ', ')
 $P = @(Select-DismPackages -Files @('\\s\a\Windows10.0-KB5099999-x64.cab', '\\s\a\readme.txt') -Kb 'KB5099999')
 Assert-That ($P.Count -eq 1 -and $P[0] -like '*.cab') 'no .msu: the .cab file' ($P -join ', ')
+
+Write-Host '=== App check result'
+. ([scriptblock]::Create((Get-FunctionText 'ConvertTo-AppHealth', 'Get-UrlStatus', 'Test-TcpPorts', 'Get-SqlTcpTarget')))
+$Run  = @([pscustomobject]@{ Name = 'W3SVC'; State = 'Running' }, [pscustomobject]@{ Name = 'AppSvc'; State = 'Stopped' })
+$R = ConvertTo-AppHealth -Wanted @('W3SVC') -Found $Run
+Assert-That ($R.Ok -and $R.Text -eq 'OK: W3SVC Running') 'running service = OK' $R.Text
+$R = ConvertTo-AppHealth -Wanted @('w3svc', 'AppSvc') -Found $Run
+Assert-That (-not $R.Ok -and $R.Text -eq 'FAILED: AppSvc Stopped') 'stopped service = FAILED (names not case sensitive)' $R.Text
+$R = ConvertTo-AppHealth -Wanted @('W3SVC') -Optional @('W3SVC') -Found @()
+Assert-That ($R.Ok) 'default W3SVC not installed = OK' $R.Text
+$R = ConvertTo-AppHealth -Wanted @('MyApp') -Found @()
+Assert-That (-not $R.Ok -and $R.Text -like '*MyApp not installed*') 'service from the CSV missing = FAILED' $R.Text
+$R = ConvertTo-AppHealth -Wanted @('W3SVC') -ServiceError 'RPC server unavailable'
+Assert-That (-not $R.Ok) 'services not readable = FAILED' $R.Text
+Assert-That ((ConvertTo-AppHealth -Url 'http://x/' -UrlCode 200).Ok -and (ConvertTo-AppHealth -Url 'http://x/' -UrlCode 302).Ok -and (ConvertTo-AppHealth -Url 'http://x/' -UrlCode 401).Ok) 'URL 200 / 302 / 401 = up'
+Assert-That (-not (ConvertTo-AppHealth -Url 'http://x/' -UrlCode 503).Ok -and -not (ConvertTo-AppHealth -Url 'http://x/' -UrlCode 404).Ok) 'URL 503 / 404 = FAILED'
+Assert-That (-not (ConvertTo-AppHealth -Url 'http://x/' -UrlError 'Unable to connect').Ok) 'URL no answer = FAILED'
+
+Write-Host '=== HTTP status of a URL (local test server)'
+$Listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+$Listener.Start(); $HttpPort = $Listener.LocalEndpoint.Port; $Listener.Stop()
+$Server = Start-Job -ArgumentList $HttpPort -ScriptBlock {
+    # Answers each request with the status code in its path (GET /503 -> 503);
+    # a connection without a request (the port probe) gets nothing
+    param($Port)
+    $L = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port); $L.Start()
+    $Texts = @{ '200' = 'OK'; '401' = 'Unauthorized'; '503' = 'Service Unavailable' }
+    # Ends by itself (Stop-Job on a blocked Accept takes minutes): after 3
+    # answered requests, or after 30 s
+    $Served = 0; $Until = (Get-Date).AddSeconds(30)
+    while ($Served -lt 3 -and (Get-Date) -lt $Until) {
+        if (-not $L.Pending()) { Start-Sleep -Milliseconds 50; continue }
+        $C = $L.AcceptTcpClient(); $S = $C.GetStream(); $S.ReadTimeout = 3000
+        $Buf = New-Object byte[] 4096; $N = 0
+        try { $N = $S.Read($Buf, 0, $Buf.Length) } catch {}
+        $Req = [System.Text.Encoding]::ASCII.GetString($Buf, 0, $N)
+        if ($Req -match '^GET /(\d{3})') {
+            $Out = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $($Matches[1]) $($Texts[$Matches[1]])`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
+            $S.Write($Out, 0, $Out.Length); $S.Flush(); $Served++
+        }
+        $C.Close()
+    }
+    $L.Stop()
+}
+$Until = (Get-Date).AddSeconds(20)
+while (-not (Test-TcpPorts -Targets @([pscustomobject]@{ Host = '127.0.0.1'; Port = $HttpPort }) -TimeoutMs 500)["127.0.0.1:$HttpPort"] -and (Get-Date) -lt $Until) { Start-Sleep -Milliseconds 300 }
+$Codes = @('503', '401', '200' | ForEach-Object { $C = $_; try { Get-UrlStatus -Url "http://127.0.0.1:$HttpPort/$C" -TimeoutSec 5 } catch { "ERR $($_.Exception.Message)" } })
+$null = Wait-Job $Server -Timeout 35; Remove-Job $Server -Force -ErrorAction SilentlyContinue
+Assert-That ($Codes[0] -eq 503 -and $Codes[1] -eq 401 -and $Codes[2] -eq 200) 'Get-UrlStatus returns 503, 401, 200 (error responses are codes, not errors)' ($Codes -join ', ')
+$E = try { Get-UrlStatus -Url 'http://127.0.0.1:1/' -TimeoutSec 3; 'no error' } catch { 'threw' }
+Assert-That ($E -eq 'threw') 'Get-UrlStatus throws when nothing answers'
+
+Write-Host '=== Access probe'
+$L2 = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0); $L2.Start(); $OpenPort = $L2.LocalEndpoint.Port
+$P = Test-TcpPorts -Targets @([pscustomobject]@{ Host = '127.0.0.1'; Port = $OpenPort }, [pscustomobject]@{ Host = '127.0.0.1'; Port = 1 }, [pscustomobject]@{ Host = 'no-such-host.invalid'; Port = 445 }) -TimeoutMs 1500
+$L2.Stop()
+Assert-That ($P["127.0.0.1:$OpenPort"] -eq $true -and $P['127.0.0.1:1'] -eq $false -and $P['no-such-host.invalid:445'] -eq $false) 'open port true, closed port and unknown host false' (($P.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')
+$T = Get-SqlTcpTarget 'sql-01.corp.example'
+Assert-That ($T.Port -eq 1433 -and (Get-SqlTcpTarget 'sql-01,14330').Port -eq 14330 -and $null -eq (Get-SqlTcpTarget 'sql-01\PROD')) 'SQL probe port: 1433 / host,port / named instance none'
