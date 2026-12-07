@@ -245,18 +245,25 @@ Goal: find out WHO deletes files over NFS (client IP + uid, file, time).
 
 
 ------------------------------------------------------------------------------
-10. Servers without (working) SCCM: copy and install the update  [DESIGN]
+10. Servers without (working) SCCM: install the update  [BUILT 2.14.0 - TRY IT]
 ------------------------------------------------------------------------------
-Idea (2026-12-07): for a server with no SCCM client, or where SCCM fails,
-the script copies the cumulative update (.msu/.cab from the Microsoft
-Update Catalog, kept on a share per Windows version) to the server and
-installs it as SYSTEM (one-time scheduled task or DISM over WinRM - wusa
-does not work in a remote session), then reboots it in its normal wave.
-The 2.13.0 SCCM check already shows which servers have no SCCM client
-(SccmBefore = "no SCCM client"). Open questions before building it:
-  [ ] Where do the update files live (share path), who downloads them?
-  [ ] Which servers may use it: only "no SCCM client", or also SCCM errors?
-  [ ] Install in the wave right before the reboot, or in a separate run?
+Decided 2026-12-07: files from SCCM (deployment package source), servers
+with no SCCM client or SCCM state Error, separate run (-InstallOnly, no
+reboots; the normal run reboots them later). See readme.txt section 6b.
+  [ ] Copy Update-ExpectedBuilds.ps1 1.7.0 to every admin host, then:
+        Update-ExpectedBuilds.ps1 -SiteServer <sccm server> -NoWrite -Verbose
+      Each version should show "N file(s) for -InstallOnly". If yellow:
+      the reason is printed (update not in a deployment package, no read
+      access to the package source share, ...). Send me the output if the
+      folder layout <package source>\<ContentUniqueID>\<file> is wrong.
+  [ ] Write the file (without -NoWrite) and do an -InstallOnly DRY RUN:
+        Staged-Reboot.ps1 -CsvPath ... -InstallOnly
+      Check that only the expected servers show "DryRun (would install)".
+  [ ] First live -InstallOnly on ONE non-critical server (a CSV with only
+      that server), then check C:\Windows\Temp\StagedReboot-Install\<KB>\
+      dism.txt on it and the Action in the report.
+  [ ] Then the normal reboot run for that server; the build check should
+      show OK.
 
 
 ------------------------------------------------------------------------------

@@ -126,3 +126,31 @@ $M = $script:Mails[0]
 Assert-That ($script:Mails.Count -eq 1 -and @($M.Attachments).Count -eq 2 -and @($M.Attachments | Where-Object { $_ -like '*.zip' }).Count -eq 0) 'clean run with -Debug: each bundle file attached, no zip'
 Assert-That ($M.Subject -like '*ATTENTION REQUIRED' -and $M.Port -eq 25 -and "$($M.To)" -eq 'to@test') 'subject has the result, port 25, address from the settings file' $M.Subject
 Remove-Item -LiteralPath $BundleDir -Recurse -Force
+
+Write-Host '=== -InstallOnly: who gets the install'
+. ([scriptblock]::Create((Get-FunctionText 'Get-InstallDecision', 'ConvertFrom-DismExitCode', 'Select-DismPackages')))
+$Exp = [pscustomobject]@{ Build = 26100; Ubr = 40000; Kb = 'KB5099999'; Files = @('\\share\x\windows11.0-kb5099999-x64.msu') }
+$Pre = [pscustomobject]@{ OsUbr = 33822; NeedsReboot = $false; PendingReasons = '' }
+Assert-That ((Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState 'NoClient').Install) 'behind, no SCCM client: install'
+Assert-That ((Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState 'Error').Install) 'behind, SCCM install failed: install'
+Assert-That ((Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState 'Ready').Action -eq 'Install skipped (SCCM client patches it)') 'working SCCM client: no install'
+Assert-That ((Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState 'Busy').Action -eq 'Install skipped (SCCM is installing)') 'SCCM installing: no install'
+Assert-That ((Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState 'Unknown').Install -eq $false) 'SCCM state unknown: no install'
+$Ok = [pscustomobject]@{ OsUbr = 40000; NeedsReboot = $false; PendingReasons = '' }
+Assert-That ((Get-InstallDecision -Pre $Ok -Expected $Exp -SccmState 'NoClient').Action -eq 'Install not needed (build OK)') 'build OK: no install'
+$Wait = [pscustomobject]@{ OsUbr = 33822; NeedsReboot = $true; PendingReasons = 'RebootPending' }
+Assert-That ((Get-InstallDecision -Pre $Wait -Expected $Exp -SccmState 'NoClient').Action -like 'Install not needed (update waiting*') 'update waiting for a reboot: no install'
+Assert-That ((Get-InstallDecision -Pre $null -Expected $Exp -SccmState 'NoClient').Action -eq 'Install skipped (unreachable)') 'unreachable: no install'
+Assert-That ((Get-InstallDecision -Pre $Pre -Expected $null -SccmState 'NoClient').Install -eq $false) 'no expected build for the version: no install'
+$NoFiles = [pscustomobject]@{ Build = 26100; Ubr = 40000; Kb = 'KB5099999'; Files = @() }
+Assert-That ((Get-InstallDecision -Pre $Pre -Expected $NoFiles -SccmState 'NoClient').Action -eq 'Install skipped (no update files from SCCM)') 'no files: no install'
+
+Write-Host '=== -InstallOnly: DISM result and packages'
+Assert-That ((ConvertFrom-DismExitCode 0) -eq 'Installed' -and (ConvertFrom-DismExitCode 3010) -eq 'Installed (reboot pending)') '0 and 3010 = installed'
+Assert-That ((ConvertFrom-DismExitCode -2146498530) -like 'Install not applicable (0x800F081E*') '0x800F081E = not applicable' (ConvertFrom-DismExitCode -2146498530)
+Assert-That ((ConvertFrom-DismExitCode -2146498525) -like 'Install FAILED (0x800F0823*servicing stack*') '0x800F0823 = needs a servicing stack update'
+Assert-That ((ConvertFrom-DismExitCode 87) -eq 'Install FAILED (DISM exit 0x00000057)') 'other code = FAILED with hex' (ConvertFrom-DismExitCode 87)
+$P = @(Select-DismPackages -Files @('\\s\a\windows11.0-kb5043080-x64.msu', '\\s\b\windows11.0-kb5099999-x64.msu') -Kb 'KB5099999')
+Assert-That ($P.Count -eq 1 -and $P[0] -eq 'windows11.0-kb5099999-x64.msu') 'checkpoint .msu files: only the KB one is passed to DISM' ($P -join ', ')
+$P = @(Select-DismPackages -Files @('\\s\a\Windows10.0-KB5099999-x64.cab', '\\s\a\readme.txt') -Kb 'KB5099999')
+Assert-That ($P.Count -eq 1 -and $P[0] -like '*.cab') 'no .msu: the .cab file' ($P -join ', ')

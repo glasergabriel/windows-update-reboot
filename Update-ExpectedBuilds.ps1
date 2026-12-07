@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Update-ExpectedBuilds.ps1 - version 1.6.0
+# Update-ExpectedBuilds.ps1 - version 1.7.0
 
 <#
 .SYNOPSIS
@@ -15,6 +15,11 @@
          remoting when the registry is disabled) - the same way
          Staged-Reboot.ps1 reads it after a reboot.
       4. Writes the most common build per version to -OutputPath.
+      5. Finds the update's files (.cab / .msu) in the source folder of the
+         SCCM deployment package that holds it, and writes their paths to
+         the "files" column. Staged-Reboot.ps1 -InstallOnly installs them
+         on servers that SCCM does not patch. A version whose files are not
+         found still gets its build - only the install is not possible.
 
     Newer catalog titles end with the build, e.g. (26100.33822); then that
     build is used and no server is read. Otherwise step 3 runs:
@@ -73,7 +78,9 @@
     Also shows which reference servers were read.
 
 .NOTES
-    Version 1.6.0. Windows PowerShell 5.1.
+    Version 1.7.0. Windows PowerShell 5.1.
+    The "files" column also needs read access to the deployment package
+    source share (the paths are checked with Test-Path).
     Needs: read access to the SCCM SMS Provider (WMI/DCOM to SiteServer),
     and the same access to servers that Staged-Reboot.ps1 needs: remote
     registry (TCP 445), or PowerShell remoting (WinRM, TCP 5985) when the
@@ -191,6 +198,40 @@ function Invoke-Wql {
     try { foreach ($Item in $Searcher.Get()) { $Item } } finally { $Searcher.Dispose() }
 }
 
+# Files of an update (CI_ID) in the source folders of the deployment packages
+# that hold it: <package source>\<ContentUniqueID>\<file name>. Only .cab and
+# .msu (.psf express files cannot be installed with DISM). Never throws.
+# Returns Paths (existing files) and Notes (why something is missing).
+function Get-UpdateFiles {
+    param([string]$Namespace, [int]$CiId)
+    $Paths = New-Object System.Collections.Generic.List[string]
+    $Notes = New-Object System.Collections.Generic.List[string]
+    try {
+        $Links = @(Invoke-Wql $Namespace "SELECT ContentID, ContentUniqueID FROM SMS_CIToContent WHERE CI_ID = $CiId")
+        if ($Links.Count -eq 0) { $Notes.Add('SCCM lists no content for this update') }
+        foreach ($Link in $Links) {
+            $Names = @(Invoke-Wql $Namespace "SELECT FileName FROM SMS_CIContentFiles WHERE ContentID = $($Link.ContentID)" |
+                ForEach-Object { [string]$_.FileName } | Where-Object { $_ -match '\.(cab|msu)$' })
+            if ($Names.Count -eq 0) { continue }
+            $Packages = @(Invoke-Wql $Namespace "SELECT PackageID FROM SMS_PackageToContent WHERE ContentID = $($Link.ContentID)")
+            if ($Packages.Count -eq 0) { $Notes.Add("$($Names -join ', '): in no deployment package (not downloaded)"); continue }
+            $Found = $false
+            foreach ($P in $Packages) {
+                $Source = [string](@(Invoke-Wql $Namespace "SELECT PkgSourcePath FROM SMS_SoftwareUpdatesPackage WHERE PackageID = '$($P.PackageID)'") | Select-Object -First 1).PkgSourcePath
+                if (-not $Source) { continue }
+                $Dir = Join-Path $Source ([string]$Link.ContentUniqueID)
+                $Here = @($Names | ForEach-Object { Join-Path $Dir $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+                if ($Here.Count -eq $Names.Count) { foreach ($H in $Here) { $Paths.Add($H) }; $Found = $true; break }
+                $Notes.Add("package $($P.PackageID): $Dir has $($Here.Count) of $($Names.Count) file(s) (no access, or not downloaded)")
+            }
+            if (-not $Found -and $Packages.Count -gt 0 -and $Notes.Count -eq 0) { $Notes.Add('no package source path readable') }
+        }
+    } catch {
+        $Notes.Add("SCCM content query failed: $($_.Exception.Message)")
+    }
+    return [PSCustomObject]@{ Paths = @($Paths | Select-Object -Unique); Notes = @($Notes) }
+}
+
 # Dot-sourced (for testing the functions): stop here.
 if ($MyInvocation.InvocationName -eq '.') { return }
 
@@ -267,12 +308,22 @@ foreach ($O in $OsMap) {
     $Posted = ([Management.ManagementDateTimeConverter]::ToDateTime($Cu.DatePosted)).ToString('yyyy-MM-dd')
     Write-Verbose "  $($O.Os): $($Cu.LocalizedDisplayName)"
 
+    # Update files for Staged-Reboot.ps1 -InstallOnly (servers SCCM does not patch)
+    $Content = Get-UpdateFiles -Namespace $Ns -CiId ([int]$Cu.CI_ID)
+    $Files   = ($Content.Paths -join '|')
+    if ($Content.Paths.Count -gt 0) {
+        Write-Host ("  {0}: {1} - {2} file(s) for -InstallOnly: {3}" -f $O.Os, $Kb, $Content.Paths.Count, (($Content.Paths | ForEach-Object { Split-Path -Path $_ -Leaf }) -join ', '))
+        foreach ($P in $Content.Paths) { Write-Verbose "    $P" }
+    } else {
+        Write-Host ("  {0}: {1} - no update files found for -InstallOnly: {2}" -f $O.Os, $Kb, ($(if ($Content.Notes.Count) { $Content.Notes -join '; ' } else { 'unknown reason' }))) -ForegroundColor Yellow
+    }
+
     # Newer catalog titles end with the build, e.g. "... (KB5131080) (26100.33822)".
     # When it is there and belongs to this version, use it - no server reads needed.
     if ($Cu.LocalizedDisplayName -match '\((\d{4,6})\.(\d+)\)\s*$' -and [int]$Matches[1] -eq $O.Build) {
         $Ubr = [int]$Matches[2]
         Write-Host ("  {0}: {1} ({2}) -> 10.0.{3}.{4}  (build from the update title)" -f $O.Os, $Kb, $Posted, $O.Build, $Ubr) -ForegroundColor Green
-        $Rows += [PSCustomObject]@{ os = $O.Os; build = "$($O.Build).$Ubr"; kb = $Kb; released = $Posted }
+        $Rows += [PSCustomObject]@{ os = $O.Os; build = "$($O.Build).$Ubr"; kb = $Kb; released = $Posted; files = $Files }
         continue
     }
 
@@ -313,11 +364,12 @@ foreach ($O in $OsMap) {
     $Color = if ($Agree -eq $Ubrs.Count) { 'Green' } else { 'Yellow' }
     Write-Host ("  {0}: {1} ({2}) -> 10.0.{3}.{4}  ({5} of {6} reference servers agree; seen: {7})" -f
         $O.Os, $Kb, $Posted, $O.Build, $Ubr, $Agree, $Ubrs.Count, (($Ubrs | Sort-Object -Unique) -join ', ')) -ForegroundColor $Color
-    $Rows += [PSCustomObject]@{ os = $O.Os; build = "$($O.Build).$Ubr"; kb = $Kb; released = $Posted }
+    $Rows += [PSCustomObject]@{ os = $O.Os; build = "$($O.Build).$Ubr"; kb = $Kb; released = $Posted; files = $Files }
 }
 
 # ---------------------------------------------------------------------------
-# 3. Write the file (os,build are what Staged-Reboot.ps1 reads; kb,released are for people)
+# 3. Write the file (os,build are what Staged-Reboot.ps1 reads; kb,released are
+#    for people; files - paths separated by | - for Staged-Reboot.ps1 -InstallOnly)
 # ---------------------------------------------------------------------------
 if ($Rows.Count -eq 0) {
     Write-Host "No build confirmed - $OutputPath not changed." -ForegroundColor Red
@@ -330,7 +382,8 @@ if (Test-Path -LiteralPath $OutputPath) {
     $Kept = @(Import-Csv -LiteralPath $OutputPath | Where-Object { "$($_.os)".Trim() -and "$($_.os)" -notmatch 'Server' })
     foreach ($K in $Kept) { Write-Host "  $($K.os): $($K.build) - client line kept from the current file (not checked against SCCM)" }
 }
-$Lines = @('os,build,kb,released') + @(@($Rows) + $Kept | ForEach-Object { "$($_.os),$($_.build),$($_.kb),$($_.released)" })
+# files is quoted: a share path may contain a comma
+$Lines = @('os,build,kb,released,files') + @(@($Rows) + $Kept | ForEach-Object { "$($_.os),$($_.build),$($_.kb),$($_.released),`"$("$($_.files)".Replace('"', ''))`"" })
 
 if ($NoWrite) {
     Write-Host "`n-NoWrite: $OutputPath not changed. It would contain:"

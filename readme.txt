@@ -13,6 +13,7 @@ CONTENTS
   5.  Parameters
   6.  How to run it
   6a. Running as a gMSA (scheduled task, no stored password)
+  6b. Installing the update where SCCM does not (-InstallOnly)
   7.  What happens in each wave type
   7a. Build check - is the latest update installed?
   8.  Safety features
@@ -67,7 +68,8 @@ reboots every server in the CSV.
                              The .99999 values are PLACEHOLDERS: replace
                              them every month. Left unchanged, every server
                              is reported BEHIND.
-  Update-ExpectedBuilds.ps1  Writes expected_builds.csv from SCCM (7a).
+  Update-ExpectedBuilds.ps1  Writes expected_builds.csv from SCCM (7a),
+                             with the update files for -InstallOnly (6b).
   Install-StagedRebootTask.ps1
                              Sets up a gMSA and a scheduled task that runs
                              the script as that account (section 6a).
@@ -249,6 +251,10 @@ the top shows every wave in run order with its servers.
                                  expected_builds.csv in the script's own
                                  folder, when it exists. With no file at
                                  all, servers are compared with each other.
+  -InstallOnly                   Install this month's update (files from
+                                 SCCM) on servers SCCM does not patch.
+                                 NO reboots. See section 6b. With -Live:
+                                 type INSTALL, or -Force.
   -LogLevel Info|Debug|Trace     Detail in the debug bundle. Default Trace.
                                    Info  - same lines as the console
                                    Debug - + timings, server/SQL/cluster
@@ -384,6 +390,83 @@ Start and follow a run:
 
 
 ------------------------------------------------------------------------------
+6b. INSTALLING THE UPDATE WHERE SCCM DOES NOT (-InstallOnly)
+------------------------------------------------------------------------------
+For servers that SCCM does not patch: no SCCM client, or the SCCM install
+of the month's update failed (SCCM state Error). The update files come
+from SCCM itself; nothing is downloaded from the internet.
+
+How it works
+  1. Update-ExpectedBuilds.ps1 (1.7.0 or newer) writes, next to each
+     build, the month's update files (.msu / .cab) as they are in the
+     source folder of the SCCM deployment package that holds the update
+     (column "files" in expected_builds.csv). Check them first:
+
+       C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server> -NoWrite
+
+     Each version shows "N file(s) for -InstallOnly", or in yellow why
+     no files were found (update in no deployment package, no access to
+     the package source share, ...). -Verbose shows the full paths.
+  2. Staged-Reboot.ps1 -InstallOnly reads that file and, per server,
+     installs only when ALL of these are true:
+       * the server answers and its build is readable
+       * its build is BEHIND the expected build of its Windows version
+       * no update is already waiting for a reboot
+       * SCCM state NoClient (no SCCM client) or Error (SCCM install
+         failed); a working SCCM client is left to SCCM
+       * the update files are readable from the admin host
+  3. For those servers, all at once: the files are copied to
+     C:\Windows\Temp\StagedReboot-Install\<KB> on the server (needs 3x
+     their size + 2 GB free on C:), and DISM /Add-Package /NoRestart is
+     started there (WMI over DCOM, else WinRM). wusa.exe is not used: it
+     refuses to run in a remote session.
+  4. The script waits up to 90 min for DISM on all of them, then reports
+     the result per server and deletes the copied files. dism.txt (DISM
+     output) and dism_full.log stay in that folder for later checks.
+
+  -InstallOnly NEVER reboots. Run the normal reboot run afterwards: the
+  servers then have a pending reboot and are rebooted in their wave.
+
+Run it
+  Dry run first (shows which servers would get the install and why the
+  others would not):
+
+     C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -InstallOnly
+
+  Live (asks you to type INSTALL; -Force for a scheduled task):
+
+     C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -InstallOnly -Live
+
+  SQL_AG and F5 waves are not special here: installing does not touch
+  SQL, the cluster or the F5 (only the reboot does). The run lock is
+  used as in a reboot run.
+
+Results (report column Action)
+  Installed                        DISM exit 0
+  Installed (reboot pending)       DISM exit 3010 - reboot it in the
+                                   normal run
+  Install not applicable (0x800F081E ...)
+                                   the update does not fit this server,
+                                   or a newer one is installed
+  Install FAILED (0x800F0823 ...)  needs a newer servicing stack update
+                                   first (install that, then run again)
+  Install FAILED (DISM exit 0x...) other DISM error; see dism.txt
+  Install FAILED (not started)     copy, free space or process start
+                                   failed (reason in the Error column)
+  Install still running after 90 min
+                                   DISM may still finish; check dism.txt
+                                   before rebooting that server
+  Install skipped (...) / Install not needed (...)
+                                   the reason it was left alone
+  FAILED, not applicable and still running make the run end with
+  ATTENTION REQUIRED (exit code 3).
+
+Needs (on top of section 3): read access from the admin host to the SCCM
+package source share; on the servers, admin rights (C$) and WMI (DCOM,
+TCP 135 + dynamic ports) or WinRM (TCP 5985) to start DISM.
+
+
+------------------------------------------------------------------------------
 7. WHAT HAPPENS IN EACH WAVE TYPE
 ------------------------------------------------------------------------------
 Before every server: a fresh status check. If it does not need a reboot
@@ -501,8 +584,9 @@ The build is compared with a baseline for that Windows version:
     over the remote registry, or over PowerShell remoting when the remote
     registry is disabled. The build most of them have wins (tie: the
     lower one). SCCM itself has no build numbers, that is why it reads
-    servers. Extra columns kb,released are written for people; this
-    script ignores them. Client lines (os without "Server") are not
+    servers. Extra columns kb,released are written for people; the
+    column files (update files in the SCCM package source) is used only
+    by -InstallOnly (section 6b). Client lines (os without "Server") are not
     read from SCCM: the ones already in the file are kept as they are.
     A version it cannot confirm is left OUT of the file (fail-safe: its
     servers show NO BASELINE instead of passing against an old build).
@@ -672,8 +756,9 @@ What the debug log records
   2   Unexpected fatal error - check run.log
   3   Finished, but ATTENTION REQUIRED (see the summary: a server not
       rebooted / unreachable / error, an F5 node still drained, a SQL node
-      not healthy, a build BEHIND / NO BASELINE / not readable, or the run
-      was aborted midway)
+      not healthy, a build BEHIND / NO BASELINE / not readable, an
+      -InstallOnly install failed or not finished, or the run was aborted
+      midway)
 
 
 ------------------------------------------------------------------------------
@@ -690,7 +775,10 @@ What the debug log records
                                (the run ended before the second try) |
                                Skipped (locked by another run) |
                                Error | Not reached (run aborted before this
-                               server) | DryRun (simulated)
+                               server) | DryRun (simulated) |
+                               -InstallOnly: Installed ... | Install
+                               FAILED ... | Install skipped ... |
+                               DryRun (would install), see section 6b
   F5State                      InPool | DRAINED | NoHealthFile | Unknown
   ClusterNodeState             Up / Paused / Down ... (SQL_AG servers)
   SqlBefore, SqlAfter          AG=role/health per AG on the node
@@ -805,6 +893,11 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
   * The build check does not ask WSUS or Microsoft which update is the
     latest. It compares with the expected builds file you maintain, or
     without it, with the other servers of the run.
+  * -InstallOnly has only been tested against fake servers. Not yet
+    checked in a real environment: the SCCM package folder layout
+    (<package source>\<ContentUniqueID>\<file>), DISM with the month's
+    .msu (checkpoint updates), and starting DISM over DCOM / WinRM. Do the
+    first live -InstallOnly run on one non-critical server.
   * Tested with dry runs under Windows PowerShell 5.1 (fake servers, local
     SQL Express, F5 health file). A live reboot, AG failover and cluster
     pause/resume have not been tested in a lab - do the first live run on
@@ -814,6 +907,11 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.14.0 -InstallOnly (section 6b): installs the month's update with DISM
+         on servers with no SCCM client or a failed SCCM install, from
+         the files in the SCCM package source; never reboots - the normal
+         run reboots them later. Update-ExpectedBuilds.ps1 1.7.0 writes
+         those files to the new "files" column of expected_builds.csv.
   2.13.0 Run lock: a marker on each server (C:\ProgramData\Staged-Reboot\
          run.lock) keeps two runs off the same server; stale after 6 h.
          SCCM install check: a server whose SCCM client is still

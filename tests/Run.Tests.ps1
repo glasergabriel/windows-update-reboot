@@ -34,7 +34,8 @@ function Invoke-TestRun {
     }
     $RunDir = Get-ChildItem -LiteralPath $Out -Directory | Select-Object -First 1
     $Rows = @{}
-    if ($RunDir) { foreach ($R in @(Import-Csv -LiteralPath (Join-Path $RunDir.FullName 'LOCAL_ONLY_real_names\Reboot_Summary_Report.csv'))) { $Rows[($R.Server -split '\.')[0]] = $R } }
+    $Report = if ($RunDir) { Join-Path $RunDir.FullName 'LOCAL_ONLY_real_names\Reboot_Summary_Report.csv' } else { '' }
+    if ($Report -and (Test-Path -LiteralPath $Report)) { foreach ($R in @(Import-Csv -LiteralPath $Report)) { $Rows[($R.Server -split '\.')[0]] = $R } }   # a stopped run has no report
     $Log = if ($RunDir) { [System.IO.File]::ReadAllText((Join-Path $RunDir.FullName 'debug_bundle\run.log')) } else { '' }
     [System.IO.File]::WriteAllText((Join-Path $Work "console_$Name.txt"), $Console)
     return [PSCustomObject]@{ Code = $Code; Rows = $Rows; Log = $Log; Console = $Console; LockDir = $Lock; MailFile = $Vars.T_MAILFILE }
@@ -94,6 +95,31 @@ $Mail = if (Test-Path -LiteralPath $R.MailFile) { Get-Content -LiteralPath $R.Ma
 Assert-That ($null -ne $Mail) 'mail sent' ($R.Console -split "`n" | Where-Object { $_ -match 'Debug:' } | Out-String)
 Assert-That ($Mail -and @($Mail.Attachments) -contains 'run.log' -and @($Mail.Attachments) -contains 'summary_report.html' -and -not (@($Mail.Attachments) -match '\.zip$')) 'each bundle file attached, no zip' "$($Mail.Attachments -join ', ')"
 Assert-That ($Mail -and $Mail.Subject -notmatch 'web-|sql-|corp\.example') 'subject without real names' $Mail.Subject
+
+Write-Host '=== -InstallOnly (no SCCM client / SCCM error)'
+$Msu = Join-Path $Work 'windows11.0-kb5099999-x64.msu'
+'fake update' | Set-Content -LiteralPath $Msu -Encoding Ascii
+$Builds = Join-Path $Work 'expected_builds.csv'
+@('os,build,kb,released,files', "Windows Server 2025,26100.40000,KB5099999,2026-12-08,`"$Msu`"") | Set-Content -LiteralPath $Builds -Encoding Ascii
+$InstallEnv = @{ T_NOPENDING = '1'; T_SCCMNOCLIENT = 'web-01'; T_SCCMERROR = 'web-02'; T_INSTALLFAIL = 'web-02' }
+$R = Invoke-TestRun 'install' $InstallEnv -Extra "-Live -Force -InstallOnly -ExpectedBuildsPath '$Builds'"
+Assert-That ($R.Rows['web-01'].Action -eq 'Installed (reboot pending)') 'no SCCM client: installed' (Get-Actions $R)
+Assert-That ($R.Rows['web-02'].Action -like 'Install FAILED (0x800F0823*') 'SCCM error + DISM error: FAILED with the reason' (Get-Actions $R)
+Assert-That ($R.Rows['sql-01'].Action -eq 'Install skipped (SCCM client patches it)') 'working SCCM client: left alone' (Get-Actions $R)
+Assert-That ($R.Console -notmatch 'TEST: REBOOT' -and $R.Console -notmatch 'Enter-SqlMaintenance') 'nothing rebooted, no SQL touched'
+Assert-That ($R.Code -eq 3 -and $R.Console -match 'Install .*FAILED') 'exit 3, ATTENTION names the failed install' "exit $($R.Code)"
+Assert-That (@(Get-ChildItem -LiteralPath $R.LockDir -File).Count -eq 0) 'run markers removed at the end'
+
+Write-Host '=== -InstallOnly dry run'
+$R = Invoke-TestRun 'install-dry' $InstallEnv -Extra "-InstallOnly -ExpectedBuildsPath '$Builds'"
+Assert-That ($R.Rows['web-01'].Action -eq 'DryRun (would install)' -and $R.Rows['web-02'].Action -eq 'DryRun (would install)') 'both would install' (Get-Actions $R)
+Assert-That ($R.Console -notmatch 'TEST: INSTALL') 'nothing installed'
+
+Write-Host '=== -InstallOnly without update files'
+$Old = Join-Path $Work 'expected_builds_old.csv'
+@('os,build,kb,released', 'Windows Server 2025,26100.40000,KB5099999,2026-12-08') | Set-Content -LiteralPath $Old -Encoding Ascii
+$R = Invoke-TestRun 'install-nofiles' $InstallEnv -Extra "-Live -Force -InstallOnly -ExpectedBuildsPath '$Old'"
+Assert-That ($R.Code -ne 0 -and $R.Console -match 'Update-ExpectedBuilds' -and $R.Console -notmatch 'TEST: INSTALL') 'stops before any change and names Update-ExpectedBuilds.ps1' "exit $($R.Code)"
 
 if ($global:TestResults.Failed -eq 0) { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }
 else { Write-Host "  Test files kept for review: $Work" -ForegroundColor Yellow }

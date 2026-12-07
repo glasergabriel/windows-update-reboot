@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.13.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.14.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -108,6 +108,15 @@
     See Staged-Reboot.settings.example.psd1. With neither, short names are
     used as they are and the domain is not masked (WARN at the start).
 
+.PARAMETER InstallOnly
+    Install this month's update on servers SCCM does not patch: no SCCM
+    client, or the SCCM install of the update failed. NO reboots - the
+    normal run reboots them later. Needs the expected builds file with the
+    update files from SCCM (Update-ExpectedBuilds.ps1 1.7.0 or newer, column
+    files). Only servers whose build is behind the expected build and that
+    have no update waiting for a reboot. Without -Live: dry run (shows who
+    would get it). With -Live: type INSTALL, or -Force.
+
 .PARAMETER LogLevel
     Detail written to the debug bundle (the console always shows Info):
       Info  - same lines as the console
@@ -132,6 +141,12 @@
     SCCM: a server whose SCCM client is downloading/installing/verifying an
     update is not rebooted in its wave; after the last wave the script waits
     up to 30 min for SCCM, then reboots it with its wave's rules, or skips it.
+
+    -InstallOnly: copies the update files (.msu/.cab from the SCCM package
+    source) to C:\Windows\Temp\StagedReboot-Install\<KB> on the server
+    (needs 3x their size + 2 GB free on C:), starts DISM /Add-Package
+    /NoRestart there (WMI/DCOM, else WinRM), waits up to 90 min for all
+    servers, then deletes the copied files (dism.txt / dism_full.log stay).
 
     Scheduled runs without a stored password: Install-StagedRebootTask.ps1
     (gMSA + scheduled task), see readme.txt section 6a.
@@ -170,6 +185,11 @@
 .EXAMPLE
     .\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\mdev_waves.csv -SqlCredential DOMAIN\sqluser
     Dry run; SQL connections use DOMAIN\sqluser (asks for its password).
+
+.EXAMPLE
+    .\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -InstallOnly -Live
+    Installs this month's update (no reboot) on the servers without a working
+    SCCM client. Asks you to type INSTALL first. Run the normal reboot run later.
 #>
 #Requires -Version 5.1
 [CmdletBinding()]
@@ -205,7 +225,11 @@ param(
     [ValidateScript({ if (Test-Path -LiteralPath $_ -PathType Leaf) { $true } else { throw "SQL credential file not found: $_" } })]
     [string]$SqlCredentialFile,
 
-    [ValidateSet('Info', 'Debug', 'Trace')] [string]$LogLevel = 'Trace'
+    [ValidateSet('Info', 'Debug', 'Trace')] [string]$LogLevel = 'Trace',
+
+    # Install this month's update (files from SCCM, see Update-ExpectedBuilds.ps1)
+    # on servers SCCM does not patch. No reboots. Dry run without -Live.
+    [switch]$InstallOnly
 )
 
 # ==============================================================================
@@ -237,6 +261,9 @@ param(
 #            Before each reboot: run lock (another run on the server ->
 #            skipped) and SCCM check (installing -> deferred to after the
 #            last wave, still installing after 30 min -> skipped).
+#            -InstallOnly replaces Stage 2: no waves, no reboots - DISM
+#            installs this month's update (files from SCCM) on servers
+#            with no SCCM client or a failed SCCM install, all at once.
 # - Stage 4: Console / log summary
 # - Final  : alias map, sanitizer leak check, debug bundle zip (always runs)
 #
@@ -256,7 +283,7 @@ $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
 
-$ScriptVersion = '2.13.0'
+$ScriptVersion = '2.14.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -310,6 +337,9 @@ $LocksHeld                 = @{}       # Server -> marker path this run wrote (r
 $SccmBusyWaitMinutes       = 30        # after the last wave: max wait for SCCM installs to finish
 $SccmPollSeconds           = 60
 $SccmDeferred              = New-Object System.Collections.Generic.List[string]   # servers SCCM was busy on
+$InstallRelDir             = 'C$\Windows\Temp\StagedReboot-Install'   # -InstallOnly: update files + logs, under \\<server>\
+$InstallTimeoutMinutes     = 90        # -InstallOnly: max wait for DISM on all servers
+$InstallPollSeconds        = 30
 $RunCompleted              = $false
 $ExitCode                  = 0
 
@@ -322,6 +352,7 @@ $RunId     = $RunStart.ToString('yyyy-MM-dd_HHmmss')
 # Folder name also says the mode and which CSV ran, e.g.
 # StagedReboot_2026-12-03_171149_DRYRUN_mdev_waves (time first, so folders sort by date)
 $RunMode   = if ($Live) { 'LIVE' } else { 'DRYRUN' }
+if ($InstallOnly) { $RunMode += '_INSTALL' }
 $CsvTag    = ([IO.Path]::GetFileNameWithoutExtension($CsvPath) -replace '[^A-Za-z0-9_.-]', '_')
 if ($CsvTag.Length -gt 40) { $CsvTag = $CsvTag.Substring(0, 40) }
 $RunName   = "StagedReboot_${RunId}_${RunMode}_$CsvTag"
@@ -2286,6 +2317,219 @@ function Get-SccmUpdateState {
 }
 
 # ------------------------------------------------------------------------------
+# -InstallOnly: install this month's update on servers SCCM does not patch
+# (no SCCM client, or the SCCM install failed). The update files come from
+# SCCM: the expected builds file (column "files", written by
+# Update-ExpectedBuilds.ps1) lists them in the deployment package source.
+# Copy them to the server, start DISM there (WMI over DCOM, else WinRM - not
+# wusa, which refuses remote sessions), wait for the exit code. NEVER reboots:
+# the normal run reboots the servers later (they then have a pending reboot).
+# ------------------------------------------------------------------------------
+
+# Whether a server gets the install, and the report text when not. Pure function.
+function Get-InstallDecision {
+    param($Pre, $Expected, [string]$SccmState)
+    $No = { param([string]$Why) [PSCustomObject]@{ Install = $false; Action = $Why } }
+    if ($null -eq $Pre)           { return (& $No 'Install skipped (unreachable)') }
+    if ($null -eq $Pre.OsUbr)     { return (& $No 'Install skipped (build not readable)') }
+    if ($null -eq $Expected)      { return (& $No 'Install skipped (no expected build for this Windows version)') }
+    if ($Pre.OsUbr -ge $Expected.Ubr) { return (& $No 'Install not needed (build OK)') }
+    if ($Pre.NeedsReboot -eq $true -and "$($Pre.PendingReasons)" -match 'RebootPending|RebootRequired|WinSxS') {
+        return (& $No 'Install not needed (update waiting for a reboot)')
+    }
+    switch ($SccmState) {
+        'NoClient' { }
+        'Error'    { }
+        'Ready'    { return (& $No 'Install skipped (SCCM client patches it)') }
+        'Busy'     { return (& $No 'Install skipped (SCCM is installing)') }
+        default    { return (& $No 'Install skipped (SCCM state unknown)') }
+    }
+    if (@($Expected.Files).Count -eq 0) { return (& $No 'Install skipped (no update files from SCCM)') }
+    return [PSCustomObject]@{ Install = $true; Action = '' }
+}
+
+# DISM exit code -> report text. Pure function.
+function ConvertFrom-DismExitCode {
+    param([int]$Code)
+    $Hex = '0x{0:X8}' -f [uint32]([int64]$Code -band [int64]4294967295)
+    switch ($Code) {
+        0           { return 'Installed' }
+        3010        { return 'Installed (reboot pending)' }
+        -2146498530 { return "Install not applicable ($Hex - the update does not fit this server, or a newer one is installed)" }
+        -2146498525 { return "Install FAILED ($Hex - needs a newer servicing stack update first)" }
+        default     { return "Install FAILED (DISM exit $Hex)" }
+    }
+}
+
+# Packages to pass to DISM: the .msu of the KB (DISM finds checkpoint .msu
+# files in the same folder by itself), else every .msu, else every .cab.
+# File names only. Pure function.
+function Select-DismPackages {
+    param([string[]]$Files, [string]$Kb)
+    $Names = @($Files | ForEach-Object { [System.IO.Path]::GetFileName($_) })
+    $Msu   = @($Names | Where-Object { $_ -match '\.msu$' } | Sort-Object)
+    if ($Msu.Count -gt 0) {
+        $Main = @($Msu | Where-Object { $Kb -and $_ -match [regex]::Escape($Kb) })
+        if ($Main.Count -gt 0) { return @($Main[0]) }
+        return $Msu
+    }
+    return @($Names | Where-Object { $_ -match '\.cab$' } | Sort-Object)
+}
+
+# CIM session to a server: WMI over DCOM, else WinRM. Throws with both errors.
+function New-RemoteCimSession {
+    param([string]$Server)
+    $Errors = @()
+    try {
+        $null = Test-TcpPort -ComputerName $Server -Port 135 -TimeoutMs 1500
+        return (New-CimSession -ComputerName $Server -SessionOption $WmiOptions -OperationTimeoutSec 30 -ErrorAction Stop)
+    } catch { $Errors += "DCOM: $(Get-InnermostMessage $_.Exception)" }
+    try { return (New-CimSession -ComputerName $Server -OperationTimeoutSec 30 -ErrorAction Stop) }
+    catch { $Errors += "WinRM: $(Get-InnermostMessage $_.Exception)" }
+    throw ($Errors -join '; ')
+}
+
+# Copies the files and starts DISM on the server. Returns $null when DISM was
+# started, else the reason. Never throws.
+function Start-UpdateInstall {
+    param([string]$Server, [string[]]$Files, [string]$Kb)
+    $RemoteDir = "\\$Server\$InstallRelDir\$Kb"
+    $LocalDir  = "$($InstallRelDir -replace '^([A-Za-z])\$', '$1:')\$Kb"
+    $Cim = $null
+    try {
+        $Size = [int64](@($Files | ForEach-Object { (Get-Item -LiteralPath $_ -ErrorAction Stop).Length }) | Measure-Object -Sum).Sum
+        $Cim  = New-RemoteCimSession -Server $Server
+        $Disk = Get-CimInstance -CimSession $Cim -ClassName Win32_LogicalDisk -Filter "DeviceID='C:'" -ErrorAction Stop
+        $Need = 3 * $Size + 2GB
+        Write-Log "[Install][$Server] C: has $([math]::Round($Disk.FreeSpace / 1GB, 1)) GB free, update files $([math]::Round($Size / 1MB)) MB" 'DEBUG' -Code 'install.space'
+        if ([int64]$Disk.FreeSpace -lt $Need) { return "not enough free space on C: ($([math]::Round($Disk.FreeSpace / 1GB, 1)) GB free, needs $([math]::Round($Need / 1GB, 1)) GB)" }
+
+        if (-not (Test-Path -LiteralPath $RemoteDir)) { $null = New-Item -Path $RemoteDir -ItemType Directory -Force -ErrorAction Stop }
+        Remove-Item -LiteralPath (Join-Path $RemoteDir 'exitcode.txt') -Force -ErrorAction SilentlyContinue
+        foreach ($F in $Files) {
+            $Target = Join-Path $RemoteDir ([System.IO.Path]::GetFileName($F))
+            if ((Test-Path -LiteralPath $Target) -and (Get-Item -LiteralPath $Target).Length -eq (Get-Item -LiteralPath $F).Length) { continue }   # copied by an earlier run
+            Invoke-Timed "copy $([System.IO.Path]::GetFileName($F)) to $Server" { Copy-Item -LiteralPath $F -Destination $Target -Force -ErrorAction Stop } 'DEBUG'
+        }
+        $Packages = @(Select-DismPackages -Files $Files -Kb $Kb)
+        if ($Packages.Count -eq 0) { return 'no .msu or .cab file among the update files' }
+        # %~dp0 = the folder of install.cmd (ends with \). The redirect comes
+        # first in the last line: "echo 0>file" would redirect handle 0.
+        $Lines = @(
+            '@echo off'
+            'rem Written by Staged-Reboot.ps1 -InstallOnly. DISM installs the update; no restart.'
+            ('dism.exe /Online /Add-Package ' + (($Packages | ForEach-Object { "/PackagePath:`"%~dp0$_`"" }) -join ' ') + ' /Quiet /NoRestart /LogPath:"%~dp0dism_full.log" > "%~dp0dism.txt" 2>&1')
+            '> "%~dp0exitcode.txt" echo %ERRORLEVEL%'
+        )
+        [System.IO.File]::WriteAllLines((Join-Path $RemoteDir 'install.cmd'), [string[]]$Lines, (New-Object System.Text.ASCIIEncoding))
+        $R = Invoke-CimMethod -CimSession $Cim -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "cmd.exe /c `"$LocalDir\install.cmd`"" } -ErrorAction Stop
+        if ($R.ReturnValue -ne 0) { return "starting DISM failed (Win32_Process.Create returned $($R.ReturnValue))" }
+        Write-Log "[Install][$Server] DISM started (process $($R.ProcessId), via $($Cim.Protocol)): $($Packages -join ', ')" 'INFO' -Code 'install.started'
+        return $null
+    } catch {
+        return "$(Get-InnermostMessage $_.Exception)"
+    } finally {
+        if ($null -ne $Cim) { Remove-CimSession -CimSession $Cim -ErrorAction SilentlyContinue }
+    }
+}
+
+# DISM result once it finished: Code, Text, Output (last lines). $null while running.
+function Get-UpdateInstallResult {
+    param([string]$Server, [string]$Kb)
+    $Dir  = "\\$Server\$InstallRelDir\$Kb"
+    $File = Join-Path $Dir 'exitcode.txt'
+    if (-not (Test-Path -LiteralPath $File)) { return $null }
+    $Text = "$(Get-Content -LiteralPath $File -Raw -ErrorAction Stop)".Trim()
+    if ($Text -notmatch '^-?\d+$') { return $null }   # still being written
+    $Out = ''
+    try { $Out = (@(Get-Content -LiteralPath (Join-Path $Dir 'dism.txt') -ErrorAction Stop | Where-Object { "$_".Trim() }) | Select-Object -Last 3) -join ' | ' } catch {}
+    return [PSCustomObject]@{ Code = [int]$Text; Text = (ConvertFrom-DismExitCode ([int]$Text)); Output = $Out }
+}
+
+# Deletes the copied update files (the logs stay). Never throws.
+function Remove-InstallFiles {
+    param([string]$Server, [string]$Kb)
+    try { Get-ChildItem -LiteralPath "\\$Server\$InstallRelDir\$Kb" -File -ErrorAction Stop | Where-Object { $_.Extension -in '.msu', '.cab' } | Remove-Item -Force -ErrorAction Stop }
+    catch { Write-Log "[Install][$Server] Copied update files not removed: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'install.cleanup.error' }
+}
+
+# Stage 2 of an -InstallOnly run.
+function Invoke-InstallStage {
+    $Ctx.Wave = 'INSTALL'
+    Write-Log "=== INSTALL: this month's update on servers SCCM does not patch - no reboots ===" 'INFO' -Code 'install.start'
+    $Running = @{}
+    foreach ($Server in @($State.Keys)) {
+        $Ctx.Server = $Server
+        $St  = $State[$Server]
+        $Pre = $PreData[$Server]
+        $Exp = if ($null -ne $Pre -and $null -ne $Pre.OsBuild) { $ExpectedBuilds[(Get-BuildKey -Build $Pre.OsBuild -OsName $Pre.OsName)] } else { $null }
+        $D   = Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState $St.SccmState
+        if (-not $D.Install) {
+            $St.Action = $D.Action
+            Write-Log "[Install][$Server] $($D.Action)" $(if ($D.Action -like 'Install not needed*') { 'DEBUG' } else { 'INFO' }) -Code 'install.decision'
+            continue
+        }
+        $LockReason = Lock-Server -Server $Server
+        if ($LockReason) {
+            $St.Action = 'Skipped (locked by another run)'
+            $St.Error  = $LockReason
+            Write-Log "[Lock][$Server] SKIPPED - $LockReason. Nothing was changed on this server." 'WARN' -Code 'server.skip.locked'
+            continue
+        }
+        $What = "$($Exp.Kb) ($(@($Exp.Files | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -join ', ')), build $($Pre.BuildVer) -> 10.0.$($Exp.Build).$($Exp.Ubr), $(if ($St.SccmState -eq 'NoClient') { 'no SCCM client' } else { 'SCCM install failed' })"
+        if ($DryRun) {
+            $St.Action = 'DryRun (would install)'
+            Write-Log "[DRY-RUN][Install][$Server] Would copy and install $What"
+            continue
+        }
+        Write-Log "[Install][$Server] Installing $What"
+        $Why = Start-UpdateInstall -Server $Server -Files $Exp.Files -Kb $Exp.Kb
+        if ($Why) {
+            $St.Action = 'Install FAILED (not started)'
+            $St.Error  = $Why
+            Write-Log "[Install][$Server] Install NOT started: $Why" 'ERROR' -Code 'install.start.error'
+            continue
+        }
+        $St.Action = 'Install started'
+        Add-Timeline $St 'install.started' $Exp.Kb
+        $Running[$Server] = $Exp.Kb
+    }
+    $Ctx.Server = ''
+    if ($Running.Count -eq 0) {
+        Write-Log "No install running$(if ($DryRun) { ' (dry run)' })." 'INFO' -Code 'install.none'
+        $Ctx.Wave = ''
+        return
+    }
+
+    Write-Log "Waiting up to $InstallTimeoutMinutes min for DISM on $($Running.Count) server(s): $(@($Running.Keys) -join ', ')" 'INFO' -Code 'install.wait'
+    $Deadline = (Get-Date).AddMinutes($InstallTimeoutMinutes)
+    while ($Running.Count -gt 0 -and (Get-Date) -lt $Deadline) {
+        Start-Sleep -Seconds $InstallPollSeconds
+        foreach ($S in @($LocksHeld.Keys)) { $null = Lock-Server -Server $S }
+        foreach ($Server in @($Running.Keys)) {
+            $Ctx.Server = $Server
+            $R = $null
+            try { $R = Get-UpdateInstallResult -Server $Server -Kb $Running[$Server] }
+            catch { Write-Log "[Install][$Server] result not readable yet: $(Get-InnermostMessage $_.Exception)" 'TRACE' -Code 'install.poll' }
+            if ($null -eq $R) { continue }
+            $St = $State[$Server]
+            $St.Action = $R.Text
+            if ($R.Text -notlike 'Installed*') { $St.Error = "DISM: $($R.Output)" }
+            Add-Timeline $St 'install.done' $R.Text
+            Write-Log "[Install][$Server] $($R.Text)$(if ($R.Output -and $R.Text -notlike 'Installed*') { " | $($R.Output)" })" $(if ($R.Text -like 'Installed*') { 'INFO' } else { 'ERROR' }) -Code 'install.done' -Data ([ordered]@{ exit_code = $R.Code; output = $R.Output })
+            Remove-InstallFiles -Server $Server -Kb $Running[$Server]
+            $Running.Remove($Server)
+        }
+        $Ctx.Server = ''
+    }
+    foreach ($Server in @($Running.Keys)) {
+        $State[$Server].Action = "Install still running after $InstallTimeoutMinutes min"
+        Write-Log "[Install][$Server] DISM has not finished after $InstallTimeoutMinutes min. It may still finish: see C:\$($InstallRelDir.Substring(3))\$($Running[$Server])\dism.txt on the server, and run the normal reboot run only after it ended." 'WARN' -Code 'install.timeout'
+    }
+    $Ctx.Wave = ''
+}
+
+# ------------------------------------------------------------------------------
 # Reboot
 # ------------------------------------------------------------------------------
 function Invoke-RemoteReboot {
@@ -2621,7 +2865,7 @@ function Write-HtmlReport {
         & $Add "<tr class=wave><td colspan=$($Cols.Count)>$WaveNo. $(& $Enc $W) <span class=small>($($Members.Count) server$(if ($Members.Count -ne 1) { 's' }))</span>$Tag</td></tr>`n"
         foreach ($Server in $Members) {
             $R   = $ByServer[$Server]
-            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in @('Error', 'Skipped (reboot state unknown)', 'Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Skipped (SQL cluster check)', 'Skipped (SCCM busy)', 'Deferred (SCCM busy)', 'Skipped (locked by another run)', 'Not reached')) -or
+            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in @('Error', 'Skipped (reboot state unknown)', 'Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Skipped (SQL cluster check)', 'Skipped (SCCM busy)', 'Deferred (SCCM busy)', 'Skipped (locked by another run)', 'Not reached')) -or ($R.Action -like 'Install FAILED*') -or ($R.Action -like 'Install not applicable*') -or ($R.Action -like 'Install still running*') -or
                    $R.BuildAttention -or $R.SqlAttention -or ($R.F5State -eq 'DRAINED')
             $RowClass = if ($Bad) { 'bad' } elseif ($R.Status -eq 'Rebooted') { 'good' } else { '' }
             $CheckClass = if ($R.BuildCheck -eq 'OK') { 'ok' } elseif ($R.BuildAttention) { 'badt' } else { 'warnt' }
@@ -2773,7 +3017,7 @@ function Complete-Run {
 # ==============================================================================
 try {
     Write-Log "=================================================================="
-    Write-Log "STAGED REBOOT CONTROLLER $ScriptVersion | Mode: $(if ($DryRun) { 'DRY-RUN (no changes)' } else { 'LIVE' }) | ForceRebootAll: $ForceRebootAll | LogLevel: $LogLevel"
+    Write-Log "STAGED REBOOT CONTROLLER $ScriptVersion | Mode: $(if ($DryRun) { 'DRY-RUN (no changes)' } else { 'LIVE' })$(if ($InstallOnly) { ' INSTALL ONLY' }) | ForceRebootAll: $ForceRebootAll | LogLevel: $LogLevel"
     Write-Log "=================================================================="
     Write-Log "Run $RunId environment" 'DEBUG' -Code 'run.environment' -Data (Get-RunEnvironment)
     Write-Log "Parameters and settings" 'DEBUG' -Code 'run.parameters' -Data ([ordered]@{
@@ -2784,10 +3028,11 @@ try {
         ExpectedBuildsPath = $ExpectedBuildsPath
         LogLevel = $LogLevel; ShutdownGraceSeconds = $ShutdownGraceSeconds; PollIntervalSeconds = $PollIntervalSeconds
         ClockSkewToleranceMinutes = $ClockSkewToleranceMinutes; ShutdownReason = $ShutdownReason
-        MailDebug = $MailDebug; SettingsFileKeys = @($LocalSettings.Keys | Sort-Object)
+        MailDebug = $MailDebug; SettingsFileKeys = @($LocalSettings.Keys | Sort-Object); InstallOnly = [bool]$InstallOnly
         BoundParameters = @($PSBoundParameters.Keys)
     })
 
+    if ($InstallOnly -and $RebootAll) { Stop-Run "-InstallOnly never reboots: leave out -RebootAll. Nothing was changed." }
     if ($DomainSuffixSource -eq 'none') {
         Write-Log "No -DomainSuffix and no DomainSuffix in $SettingsPath`: short names in the CSV are used as they are, and the AD domain is NOT masked in the debug bundle. Create that file (see Staged-Reboot.settings.example.psd1)." 'WARN' -Code 'run.domainsuffix.none'
     }
@@ -2846,7 +3091,8 @@ try {
             SqlAgs       = @()
             SqlPaused    = $false
             SqlTouched   = $false   # an AG was failed over from this node
-            SccmBefore   = ''       # SCCM client state at the pre-check
+            SccmBefore   = ''       # SCCM client state at the pre-check (text)
+            SccmState    = ''       # ... as Busy / Error / Ready / NoClient / Unknown
             Timing       = [ordered]@{}
             Timeline     = New-Object System.Collections.Generic.List[object]
             LastPoll     = ''
@@ -2903,19 +3149,33 @@ try {
             # A row whose os label names no "Server" (e.g. "Windows 11 24H2") is for clients
             $Key   = Get-BuildKey -Build $B -OsName $(if ($Label) { $Label } else { 'Server' })
             if ($ExpectedBuilds.ContainsKey($Key)) { Stop-Run "Expected builds file line ${Line}: build $Key is listed twice. Nothing was changed." }
-            $ExpectedBuilds[$Key] = [PSCustomObject]@{ Build = $B; Ubr = [int]$Matches[2]; Label = $Label }
+            # kb + files (paths separated by |): written by Update-ExpectedBuilds.ps1 1.7.0+, used by -InstallOnly
+            $Files = @("$($R.files)" -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            if ($InstallOnly -and $Files.Count -gt 0) {
+                $Gone = @($Files | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+                if ($Gone.Count -gt 0) {
+                    Write-Log "Expected builds file line ${Line}: $($Gone.Count) of $($Files.Count) update file(s) not readable from this host ($($Gone -join ', ')) - no install for $Label." 'WARN' -Code 'install.files.missing'
+                    $Files = @()
+                }
+            }
+            $ExpectedBuilds[$Key] = [PSCustomObject]@{ Build = $B; Ubr = [int]$Matches[2]; Label = $Label; Kb = "$($R.kb)".Trim(); Files = $Files }
         }
         if ($ExpectedBuilds.Count -eq 0) { Stop-Run "Expected builds file $ExpectedBuildsPath has no build values. Nothing was changed." }
+        if ($InstallOnly -and @($ExpectedBuilds.Values | Where-Object { $_.Files.Count -gt 0 -and $_.Kb }).Count -eq 0) {
+            Stop-Run "-InstallOnly: the expected builds file lists no usable update files (column 'files'). Run Update-ExpectedBuilds.ps1 (1.7.0 or newer) first. Nothing was changed."
+        }
         foreach ($Key in ($ExpectedBuilds.Keys | Sort-Object)) {
             $E = $ExpectedBuilds[$Key]
             Write-Log "Expected build: $($E.Label) -> 10.0.$($E.Build).$($E.Ubr) or newer" 'INFO' -Code 'build.expected'
         }
     } else {
+        if ($InstallOnly) { Stop-Run "-InstallOnly needs the expected builds file with the update files from SCCM (Update-ExpectedBuilds.ps1). Nothing was changed." }
         Write-Log "No expected builds file (no -ExpectedBuildsPath, no expected_builds.csv next to the script): each server's build is compared with the newest build of the same Windows version in this run." 'INFO' -Code 'build.fleet'
     }
 
     # --- SQL_AG prerequisites ---
-    $HasSqlWaves = @($SortedWaves | Where-Object { $_ -like $SqlWaveTag }).Count -gt 0
+    # -InstallOnly touches no SQL or cluster: no SQL prerequisites
+    $HasSqlWaves = (-not $InstallOnly) -and @($SortedWaves | Where-Object { $_ -like $SqlWaveTag }).Count -gt 0
     if ($HasSqlWaves) {
         try {
             Import-Module FailoverClusters -ErrorAction Stop
@@ -2997,14 +3257,22 @@ try {
         Write-Log "Plan: wave '$W'$Tag -> $($WaveGroups[$W] -join ', ')" 'DEBUG' -Code 'plan.wave'
     }
     Write-Host $Rule
-    Write-Host "  Reboot: $(if ($ForceRebootAll) { 'ALL servers (-RebootAll)' } else { 'only servers with a pending reboot' })"
+    if ($InstallOnly) {
+        Write-Host "  INSTALL ONLY: this month's update on servers with no SCCM client or a failed SCCM install, when their build is behind. NO reboots."
+    } else {
+        Write-Host "  Reboot: $(if ($ForceRebootAll) { 'ALL servers (-RebootAll)' } else { 'only servers with a pending reboot' })"
+    }
     Write-Host ""
 
     if (-not $Live) {
         Write-Host "  DRY-RUN: nothing will be changed. Add -Live to actually reboot (Get-Help $($MyInvocation.MyCommand.Name) -Examples)." -ForegroundColor Cyan
         Write-Host ""
     } else {
-        Write-Host "  *** LIVE RUN - THE SERVERS ABOVE WILL BE REBOOTED ***" -ForegroundColor Red
+        if ($InstallOnly) {
+            Write-Host "  *** LIVE RUN - THE UPDATE WILL BE INSTALLED ON THE SERVERS THAT NEED IT (no reboots) ***" -ForegroundColor Red
+        } else {
+            Write-Host "  *** LIVE RUN - THE SERVERS ABOVE WILL BE REBOOTED ***" -ForegroundColor Red
+        }
         if ($HasSqlWaves) { Write-Host "  *** SQL_AG waves: availability groups WILL BE FAILED OVER and cluster nodes paused ***" -ForegroundColor Red }
         Write-Host ""
         if (-not $Force) {
@@ -3012,8 +3280,9 @@ try {
                 Stop-Run "LIVE run needs -Force when running unattended. Aborted - nothing was changed."
             }
             $Answer = $null
-            try { $Answer = Read-Host "  Type REBOOT (capitals) to continue, anything else aborts" } catch {}
-            if ($Answer -cne 'REBOOT') {
+            $Word = if ($InstallOnly) { 'INSTALL' } else { 'REBOOT' }
+            try { $Answer = Read-Host "  Type $Word (capitals) to continue, anything else aborts" } catch {}
+            if ($Answer -cne $Word) {
                 Stop-Run "LIVE run not confirmed. Aborted - nothing was changed." 'WARN'
             }
         }
@@ -3040,8 +3309,9 @@ try {
             Write-RebootEvents -Server $Server -Since (Get-Date).AddDays(-2) -Max 15 -Label 'pre-check, last 48 h'
             $Sccm = Get-SccmUpdateState -Server $Server
             $St.SccmBefore = $Sccm.Text
+            $St.SccmState  = $Sccm.State
             if ($Sccm.State -ne 'Ready') { Write-Log "[Pre-Check][$Server] $($Sccm.Text)" $(if ($Sccm.State -eq 'NoClient') { 'INFO' } else { 'WARN' }) -Code 'precheck.sccm' }
-            if ($St.Wave -like $SqlWaveTag) {
+            if ($St.Wave -like $SqlWaveTag -and -not $InstallOnly) {
                 $PreSql[$Server] = Get-SqlAgSummary -Instance $St.SqlInstance
                 $Level = if ($PreSql[$Server].AllHealthy) { 'INFO' } else { 'WARN' }
                 Write-Log "[Pre-Check][$Server] SQL $($St.SqlInstance) | Cluster node: $(Get-ClusterNodeStateText -Server $Server) | $($PreSql[$Server].Text)" $Level
@@ -3066,7 +3336,7 @@ try {
     if ($LocksHeld.Count -gt 0) { Write-Log "Run markers written on $($LocksHeld.Count) server(s) ($LockRelPath)." 'DEBUG' -Code 'lock.summary' }
 
     # SQL clusters: every node in a SQL_AG wave, and no node paused/draining
-    $ClusterLayoutProblems = @(Test-SqlClusterLayout)
+    $ClusterLayoutProblems = if ($InstallOnly) { @() } else { @(Test-SqlClusterLayout) }
     # Not a reason to stop the run: the affected servers are skipped, the rest runs
     foreach ($P in $ClusterLayoutProblems) { Write-Log "[Pre-Check] SQL cluster: $P" 'WARN' -Code 'precheck.cluster.layout' }
     # A SQL_AG node that needs a reboot but whose SQL instance could not be
@@ -3084,10 +3354,12 @@ try {
     # ==============================================================================
     $Ctx.Stage = 'STAGE2'
     $StageSw.Restart()
-    Write-Log "=== STAGE 2: Executing $($SortedWaves.Count) wave(s): $($SortedWaves -join ' -> ') ==="
+    $WavesToRun = if ($InstallOnly) { @() } else { $SortedWaves }   # -InstallOnly: no waves, no reboots
+    if (-not $InstallOnly) { Write-Log "=== STAGE 2: Executing $($SortedWaves.Count) wave(s): $($SortedWaves -join ' -> ') ===" }
     $AbortReason = $null
     try {
-        foreach ($WaveName in $SortedWaves) {
+        if ($InstallOnly) { Invoke-InstallStage }
+        foreach ($WaveName in $WavesToRun) {
             foreach ($S in @($LocksHeld.Keys)) { $null = Lock-Server -Server $S }   # refresh the markers
             Invoke-Wave -WaveName $WaveName -Servers $WaveGroups[$WaveName].ToArray()
         }
@@ -3112,7 +3384,7 @@ try {
                 }
                 Write-Log "[SCCM] Wait done$(if ($Busy.Count) { "; still busy: $($Busy -join ', ') (will be skipped)" } else { ': SCCM finished on all of them' })." $(if ($Busy.Count) { 'WARN' } else { 'INFO' }) -Code 'sccm.final.end'
             }
-            foreach ($WaveName in $SortedWaves) {
+            foreach ($WaveName in $WavesToRun) {
                 $Again = @($SccmDeferred | Where-Object { $State[$_].Wave -eq $WaveName })
                 if ($Again.Count -gt 0) { Invoke-Wave -WaveName $WaveName -Servers $Again -Final }
             }
@@ -3189,7 +3461,7 @@ try {
         $ClusterState = ''
         $SqlAfter     = $null
         $SqlAttention = $false
-        if ($St.Wave -like $SqlWaveTag -and $null -ne $Post) {
+        if ($St.Wave -like $SqlWaveTag -and $null -ne $Post -and -not $InstallOnly) {
             $ClusterState = Get-ClusterNodeStateText -Server $Server
             $SqlAfter     = Get-SqlAgSummary -Instance $St.SqlInstance
             $SqlAttention = (-not $SqlAfter.AllHealthy) -or ($ClusterModuleOk -and $ClusterState -ne 'Up')
@@ -3347,6 +3619,8 @@ try {
     $SqlSkipped   = @($Summary | Where-Object { $_.Action -in @('Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Skipped (SQL cluster check)') })
     $SccmSkipped  = @($Summary | Where-Object { $_.Action -in @('Skipped (SCCM busy)', 'Deferred (SCCM busy)') })
     $LockSkipped  = @($Summary | Where-Object { $_.Action -eq 'Skipped (locked by another run)' })
+    $Installed    = @($Summary | Where-Object { $_.Action -like 'Installed*' }).Count
+    $InstallBad   = @($Summary | Where-Object { $_.Action -like 'Install FAILED*' -or $_.Action -like 'Install not applicable*' -or $_.Action -like 'Install still running*' })
     $Errors       = @($Summary | Where-Object { $_.Action -eq 'Error' }).Count
     $NotReached   = @($Summary | Where-Object { $_.Action -eq 'Not reached' }).Count
     $StillPending = @($Summary | Where-Object { $_.StillNeedsReboot -eq 'True' }).Count
@@ -3355,7 +3629,7 @@ try {
     $BuildOk       = @($Summary | Where-Object { $_.BuildCheck -eq 'OK' }).Count
     $BuildProblems = @($Summary | Where-Object { $_.BuildAttention -eq $true })
 
-    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count -or $SccmSkipped.Count -or $LockSkipped.Count
+    $NeedsAttention = $AbortReason -or $NotRebooted -or $Unreachable -or $Errors -or $SkipUnknown.Count -or $SqlSkipped.Count -or $SqlStopReason -or $StillDrained.Count -or $SqlProblems.Count -or $BuildProblems.Count -or @($ClusterLayoutProblems).Count -or $SccmSkipped.Count -or $LockSkipped.Count -or $InstallBad.Count
 
     # Per-server timelines (debug log only)
     foreach ($St in $State.Values) {
@@ -3367,7 +3641,7 @@ try {
     Write-Log "=================================================================="
     Write-Log "                 STAGE 4: EXECUTION SUMMARY REPORT                "
     Write-Log "=================================================================="
-    Write-Log "  Mode                           : $(if ($DryRun) { 'DRY-RUN (no changes made)' } else { 'LIVE' })"
+    Write-Log "  Mode                           : $(if ($DryRun) { 'DRY-RUN (no changes made)' } else { 'LIVE' })$(if ($InstallOnly) { ', INSTALL ONLY (no reboots)' })"
     Write-Log "  Total target servers           : $Total"
     Write-Log "  Rebooted (boot time verified)  : $Rebooted"
     Write-Log "  Reboot issued but NOT verified : $NotRebooted"
@@ -3377,6 +3651,10 @@ try {
     Write-Log "  Skipped (SQL problem)          : $($SqlSkipped.Count)"
     Write-Log "  Skipped (SCCM still installing): $($SccmSkipped.Count)"
     Write-Log "  Skipped (another run on it)    : $($LockSkipped.Count)"
+    if ($InstallOnly) {
+        Write-Log "  Update installed (-InstallOnly): $Installed"
+        Write-Log "  Install failed / not finished  : $($InstallBad.Count)"
+    }
     Write-Log "  Errors before/at reboot        : $Errors"
     Write-Log "  Not reached (run aborted)      : $NotReached"
     Write-Log "  Still flagged pending reboot   : $StillPending"
@@ -3391,6 +3669,9 @@ try {
     }
     foreach ($S in $SccmSkipped) {
         $Attention.Add("SCCM $($S.Server): still installing updates, NOT rebooted$(if ($S.Error) { " - $($S.Error)" } elseif ($S.SccmAfter) { " - $($S.SccmAfter)" })")
+    }
+    foreach ($S in $InstallBad) {
+        $Attention.Add("Install $($S.Server): $($S.Action)$(if ($S.Error) { " - $($S.Error)" })")
     }
     foreach ($S in $LockSkipped) {
         $Attention.Add("$($S.Server): NOT rebooted - $($S.Error)")
@@ -3428,6 +3709,8 @@ try {
         'Skipped - SQL problem'      = @{ N = $SqlSkipped.Count; Warn = $true }
         'Skipped - SCCM installing'  = @{ N = $SccmSkipped.Count; Warn = $true }
         'Skipped - other run'        = @{ N = $LockSkipped.Count; Warn = $true }
+        'Update installed'           = @{ N = $Installed }
+        'Install failed'             = @{ N = $InstallBad.Count; Warn = $true }
         'Errors'                     = @{ N = $Errors; Warn = $true }
         'Still pending reboot'       = @{ N = $StillPending }
         'Build OK'                   = @{ N = $BuildOk }

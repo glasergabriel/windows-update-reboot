@@ -25,7 +25,7 @@ function Get-ServerStatus {
             $Boot = (Get-Date).AddMinutes(2)   # booted a second time, after the confirmed reboot
         }
     }
-    $Need = $Ctx.Stage -ne 'STAGE3'
+    $Need = $Ctx.Stage -ne 'STAGE3' -and -not $env:T_NOPENDING
     [PSCustomObject]@{ Online = $true; NeedsReboot = $Need; PendingReasons = $(if ($Need) { 'RebootPending' } else { '' })
         BuildVer = '10.0.26100.33822'; OsBuild = 26100; OsUbr = 33822; OsName = 'Windows Server 2025 Standard (24H2)'; BuildSource = 'Registry'
         BootTime = $Boot; BootSource = 'Event6005'; LastBoot = $Boot.ToString('yyyy-MM-dd HH:mm:ss'); Uptime = '0d 0h 1m' }
@@ -42,6 +42,8 @@ function Get-SccmUpdateState { param([string]$Server, [string]$Level = 'DEBUG')
     # Busy from the wave check (call 2) on; done at call 3 unless T_SCCMNEVER
     $Busy = $env:T_SCCMBUSY -and $Server -like "$($env:T_SCCMBUSY)*" -and $Ctx.Stage -eq 'STAGE2' -and ($env:T_SCCMNEVER -or $script:SccmCalls[$Server] -le 2)
     if ($Busy) { return [PSCustomObject]@{ State = 'Busy'; Text = 'SCCM: KB5001 Installing 50%'; Updates = @() } }
+    if ($env:T_SCCMNOCLIENT -and $Server -like "$($env:T_SCCMNOCLIENT)*") { return [PSCustomObject]@{ State = 'NoClient'; Text = 'SCCM: no client'; Updates = @() } }
+    if ($env:T_SCCMERROR -and $Server -like "$($env:T_SCCMERROR)*") { return [PSCustomObject]@{ State = 'Error'; Text = 'SCCM: KB5099999 Error 0x80240017'; Updates = @() } }
     return [PSCustomObject]@{ State = 'Ready'; Text = 'SCCM: no missing updates'; Updates = @() }
 }
 
@@ -61,5 +63,19 @@ function Exit-SqlMaintenance { param($Server, $St) Write-Log "TEST: Exit-SqlMain
 function Resume-SqlClusterNode { param($Server, $St) $St.SqlPaused = $false; Write-Log "TEST: resumed $Server" 'WARN' }
 
 function Send-MailMessage { param($SmtpServer, $Port, $From, $To, $Subject, $Body, $Attachments, [switch]$UseSsl, $ErrorAction)
-    [PSCustomObject]@{ To = $To; Subject = $Subject; Attachments = @($Attachments | ForEach-Object { Split-Path -Path $_ -Leaf }) } | ConvertTo-Json | Set-Content -LiteralPath $env:T_MAILFILE }
+    [PSCustomObject]@{ To = $To; Subject = $Subject; Attachments = @($Attachments | ForEach-Object { [System.IO.Path]::GetFileName($_) }) } | ConvertTo-Json | Set-Content -LiteralPath $env:T_MAILFILE }
 
+
+# -InstallOnly (T_NOPENDING: servers have no pending reboot; T_SCCMNOCLIENT /
+# T_SCCMERROR: SCCM state of matching servers; T_INSTALLFAIL: DISM fails there)
+$InstallPollSeconds = 1
+$InstallCalls       = @{}
+function Start-UpdateInstall { param([string]$Server, [string[]]$Files, [string]$Kb)
+    Write-Log "TEST: INSTALL $Server $Kb $(@($Files | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -join ',')" 'WARN'
+    return $null }
+function Get-UpdateInstallResult { param([string]$Server, [string]$Kb)
+    $script:InstallCalls[$Server] = 1 + [int]$script:InstallCalls[$Server]
+    if ($script:InstallCalls[$Server] -lt 2) { return $null }   # still running at the first poll
+    $Code = if ($env:T_INSTALLFAIL -and $Server -like "$($env:T_INSTALLFAIL)*") { -2146498525 } else { 3010 }
+    [PSCustomObject]@{ Code = $Code; Text = (ConvertFrom-DismExitCode $Code); Output = 'TEST dism output' } }
+function Remove-InstallFiles { param([string]$Server, [string]$Kb) Write-Log "TEST: cleanup $Server" 'WARN' }
