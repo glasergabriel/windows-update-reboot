@@ -143,12 +143,15 @@ Write-Host '=== -InstallOnly: who gets the install'
 . ([scriptblock]::Create((Get-FunctionText 'Get-InstallDecision', 'ConvertFrom-DismExitCode', 'Select-DismPackages')))
 $Exp = [pscustomobject]@{ Build = 26100; Ubr = 40000; Kb = 'KB5099999'; Files = @('\\share\x\windows11.0-kb5099999-x64.msu') }
 $Pre = [pscustomobject]@{ OsUbr = 33822; NeedsReboot = $false; PendingReasons = '' }
+$Ok = [pscustomobject]@{ OsUbr = 40000; NeedsReboot = $false; PendingReasons = '' }
 Assert-That ((Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState 'NoClient').Install) 'behind, no SCCM client: install'
 Assert-That ((Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState 'Error').Install) 'behind, SCCM install failed: install'
-Assert-That ((Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState 'Ready').Action -eq 'Install skipped (SCCM client patches it)') 'working SCCM client: no install'
+Assert-That ((Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState 'Ready').Action -eq 'Install skipped (SCCM client patches it)') 'SCCM client, missing count not known: no install'
+Assert-That ((Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState 'Ready' -SccmMissing 1).Action -eq 'Install skipped (SCCM client patches it)') 'SCCM lists an update: no install'
+Assert-That ((Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState 'Ready' -SccmMissing 0).Install) 'behind, SCCM lists nothing (not deployed): install'
+Assert-That ((Get-InstallDecision -Pre $Ok -Expected $Exp -SccmState 'Ready' -SccmMissing 0).Action -eq 'Install not needed (build OK)') 'build OK, SCCM lists nothing: no install'
 Assert-That ((Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState 'Busy').Action -eq 'Install skipped (SCCM is installing)') 'SCCM installing: no install'
 Assert-That ((Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState 'Unknown').Install -eq $false) 'SCCM state unknown: no install'
-$Ok = [pscustomobject]@{ OsUbr = 40000; NeedsReboot = $false; PendingReasons = '' }
 Assert-That ((Get-InstallDecision -Pre $Ok -Expected $Exp -SccmState 'NoClient').Action -eq 'Install not needed (build OK)') 'build OK: no install'
 $Wait = [pscustomobject]@{ OsUbr = 33822; NeedsReboot = $true; PendingReasons = 'RebootPending' }
 Assert-That ((Get-InstallDecision -Pre $Wait -Expected $Exp -SccmState 'NoClient').Action -like 'Install not needed (update waiting*') 'update waiting for a reboot: no install'

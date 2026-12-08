@@ -1,5 +1,5 @@
 ==============================================================================
- TEST PLAN - Staged-Reboot 2.15.2 / Update-ExpectedBuilds 1.7.0
+ TEST PLAN - Staged-Reboot 2.16.0 / Update-ExpectedBuilds 1.7.0
  What to test on the real servers, in this order, with examples.
 ==============================================================================
 How to use it
@@ -63,7 +63,7 @@ A0. Get all files from GitHub (every time before testing)
 A1. The right versions are in place
   DO      Select-String -Path C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Pattern '^\$ScriptVersion'
           Select-String -Path C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -Pattern '- version'
-  EXPECT  $ScriptVersion = '2.15.2'  and  version 1.7.0
+  EXPECT  $ScriptVersion = '2.16.0'  and  version 1.7.0
   IF NOT  Run A0 again.
 
 A2. The local settings file
@@ -82,7 +82,7 @@ A2. The local settings file
 A3. The tests pass on this host (no server is touched)
   DO      powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\stage-reboot\tests\Invoke-Tests.ps1
           $LASTEXITCODE
-  EXPECT  "108 passed, 0 failed" and exit code 0 (takes 1-2 min).
+  EXPECT  "113 passed, 0 failed" and exit code 0 (takes 1-2 min).
   IF NOT  Send me the FAIL lines.
 
 A4. Failover Clustering module (only hosts that run SQL_AG waves)
@@ -237,9 +237,11 @@ D2. Write the file and look at it
 D3. -InstallOnly dry run
   DO      C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -InstallOnly
   EXPECT  "DryRun (would install)" ONLY on servers that are behind AND have
-          no SCCM client or SCCM state Error. All others say why not, e.g.
-          "Install skipped (SCCM client patches it)", "Install not needed
-          (build OK)".
+          no SCCM client, SCCM state Error, or SCCM "no missing updates"
+          (2.16.0: the update is not deployed to them - PRE SRV-08 and
+          SRV-18). All others say why not, e.g. "Install skipped (SCCM
+          client patches it)" (SCCM lists an update for it), "Install not
+          needed (build OK)".
   IF NOT  A server you expected is missing: its Action says the reason.
 
 D4. First live install on ONE non-critical server

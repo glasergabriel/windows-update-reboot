@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.15.2   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.16.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -117,7 +117,10 @@
 
 .PARAMETER InstallOnly
     Install this month's update on servers SCCM does not patch: no SCCM
-    client, or the SCCM install of the update failed. NO reboots - the
+    client, the SCCM install of the update failed, or SCCM lists no missing
+    update for a server that is behind (the update is not deployed to it).
+    A server for which SCCM lists any update (waiting, available, pending
+    reboot) is left to SCCM. NO reboots - the
     normal run reboots them later. Needs the expected builds file with the
     update files from SCCM (Update-ExpectedBuilds.ps1 1.7.0 or newer, column
     files). Only servers whose build is behind the expected build and that
@@ -312,7 +315,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.15.2'
+$ScriptVersion = '2.16.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -2390,7 +2393,8 @@ function Get-SccmUpdateState {
 
 # ------------------------------------------------------------------------------
 # -InstallOnly: install this month's update on servers SCCM does not patch
-# (no SCCM client, or the SCCM install failed). The update files come from
+# (no SCCM client, the SCCM install failed, or SCCM lists nothing missing
+# although the build is behind: not deployed to it). The update files come from
 # SCCM: the expected builds file (column "files", written by
 # Update-ExpectedBuilds.ps1) lists them in the deployment package source.
 # Copy them to the server, start DISM there (WMI over DCOM, else WinRM - not
@@ -2399,8 +2403,9 @@ function Get-SccmUpdateState {
 # ------------------------------------------------------------------------------
 
 # Whether a server gets the install, and the report text when not. Pure function.
+# -SccmMissing: number of updates SCCM lists for the server (-1 = not known).
 function Get-InstallDecision {
-    param($Pre, $Expected, [string]$SccmState)
+    param($Pre, $Expected, [string]$SccmState, [int]$SccmMissing = -1)
     $No = { param([string]$Why) [PSCustomObject]@{ Install = $false; Action = $Why } }
     if ($null -eq $Pre)           { return (& $No 'Install skipped (unreachable)') }
     if ($null -eq $Pre.OsUbr)     { return (& $No 'Install skipped (build not readable)') }
@@ -2412,7 +2417,11 @@ function Get-InstallDecision {
     switch ($SccmState) {
         'NoClient' { }
         'Error'    { }
-        'Ready'    { return (& $No 'Install skipped (SCCM client patches it)') }
+        'Ready'    {
+            # Nothing listed but the build is behind: the update is not
+            # deployed to this server, so SCCM will never install it.
+            if ($SccmMissing -ne 0) { return (& $No 'Install skipped (SCCM client patches it)') }
+        }
         'Busy'     { return (& $No 'Install skipped (SCCM is installing)') }
         default    { return (& $No 'Install skipped (SCCM state unknown)') }
     }
@@ -2535,7 +2544,7 @@ function Invoke-InstallStage {
         $St  = $State[$Server]
         $Pre = $PreData[$Server]
         $Exp = if ($null -ne $Pre -and $null -ne $Pre.OsBuild) { $ExpectedBuilds[(Get-BuildKey -Build $Pre.OsBuild -OsName $Pre.OsName)] } else { $null }
-        $D   = Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState $St.SccmState
+        $D   = Get-InstallDecision -Pre $Pre -Expected $Exp -SccmState $St.SccmState -SccmMissing $St.SccmMissing
         if (-not $D.Install) {
             $St.Action = $D.Action
             Write-Log "[Install][$Server] $($D.Action)" $(if ($D.Action -like 'Install not needed*') { 'DEBUG' } else { 'INFO' }) -Code 'install.decision'
@@ -2548,7 +2557,7 @@ function Invoke-InstallStage {
             Write-Log "[Lock][$Server] SKIPPED - $LockReason. Nothing was changed on this server." 'WARN' -Code 'server.skip.locked'
             continue
         }
-        $What = "$($Exp.Kb) ($(@($Exp.Files | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -join ', ')), build $($Pre.BuildVer) -> 10.0.$($Exp.Build).$($Exp.Ubr), $(if ($St.SccmState -eq 'NoClient') { 'no SCCM client' } else { 'SCCM install failed' })"
+        $What = "$($Exp.Kb) ($(@($Exp.Files | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -join ', ')), build $($Pre.BuildVer) -> 10.0.$($Exp.Build).$($Exp.Ubr), $(switch ($St.SccmState) { 'NoClient' { 'no SCCM client' } 'Error' { 'SCCM install failed' } default { 'SCCM lists no missing update: not deployed to it' } })"
         if ($DryRun) {
             $St.Action = 'DryRun (would install)'
             Write-Log "[DRY-RUN][Install][$Server] Would copy and install $What"
@@ -3373,6 +3382,7 @@ try {
             SqlTouched   = $false   # an AG was failed over from this node
             SccmBefore   = ''       # SCCM client state at the pre-check (text)
             SccmState    = ''       # ... as Busy / Error / Ready / NoClient / Unknown
+            SccmMissing  = -1       # ... number of updates SCCM lists (-1 = not read)
             AppServices  = $AppSvc  # app check (see Get-AppHealth)
             AppOptional  = $AppOpt
             AppUrl       = $AppUrl
@@ -3611,6 +3621,7 @@ try {
             $Sccm = Get-SccmUpdateState -Server $Server
             $St.SccmBefore = $Sccm.Text
             $St.SccmState  = $Sccm.State
+            $St.SccmMissing = @($Sccm.Updates).Count
             if ($Sccm.State -ne 'Ready') { Write-Log "[Pre-Check][$Server] $($Sccm.Text)" $(if ($Sccm.State -eq 'NoClient') { 'INFO' } else { 'WARN' }) -Code 'precheck.sccm' }
             if ($St.Wave -like $F5WaveTag -and -not $InstallOnly) {
                 $F5P = Get-F5Paths -Server $Server

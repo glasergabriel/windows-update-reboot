@@ -44,6 +44,7 @@ function Get-SccmUpdateState { param([string]$Server, [string]$Level = 'DEBUG')
     if ($Busy) { return [PSCustomObject]@{ State = 'Busy'; Text = 'SCCM: KB5001 Installing 50%'; Updates = @() } }
     if ($env:T_SCCMNOCLIENT -and $Server -like "$($env:T_SCCMNOCLIENT)*") { return [PSCustomObject]@{ State = 'NoClient'; Text = 'SCCM: no client'; Updates = @() } }
     if ($env:T_SCCMERROR -and $Server -like "$($env:T_SCCMERROR)*") { return [PSCustomObject]@{ State = 'Error'; Text = 'SCCM: KB5099999 Error 0x80240017'; Updates = @() } }
+    if ($env:T_SCCMWAITING -and $Server -like "$($env:T_SCCMWAITING)*") { return [PSCustomObject]@{ State = 'Ready'; Text = 'SCCM: KB5099999 WaitServiceWindow'; Updates = @([PSCustomObject]@{ Code = 14; Text = 'KB5099999 WaitServiceWindow'; Title = 'KB5099999' }) } }
     return [PSCustomObject]@{ State = 'Ready'; Text = 'SCCM: no missing updates'; Updates = @() }
 }
 

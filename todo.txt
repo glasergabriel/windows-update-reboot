@@ -188,6 +188,10 @@ bring them up to date.
 
   [ ] Check in SCCM why the November cumulative update is not installed on
       them (deployment, collection, maintenance window, client errors)
+  Same on PRE (2026-12-08): SRV-08 and SRV-18 BEHIND with SCCM "no missing
+  updates" = the update is not deployed to them. Since 2.16.0 -InstallOnly
+  installs it on such servers (see 10). Adding them to the deployment's
+  collection is still the lasting fix.
 
 
 ------------------------------------------------------------------------------
@@ -250,6 +254,8 @@ Goal: find out WHO deletes files over NFS (client IP + uid, file, time).
 Decided 2026-12-07: files from SCCM (deployment package source), servers
 with no SCCM client or SCCM state Error, separate run (-InstallOnly, no
 reboots; the normal run reboots them later). See readme.txt section 6b.
+Decided 2026-12-08 (2.16.0): also servers that are behind while SCCM lists
+no missing update (not deployed to them).
   [ ] Copy Update-ExpectedBuilds.ps1 1.7.0 to every admin host, then:
         Update-ExpectedBuilds.ps1 -SiteServer <sccm server> -NoWrite -Verbose
       Each version should show "N file(s) for -InstallOnly". If yellow:

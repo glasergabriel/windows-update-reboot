@@ -103,18 +103,20 @@ $Msu = Join-Path $Work 'windows11.0-kb5099999-x64.msu'
 'fake update' | Set-Content -LiteralPath $Msu -Encoding Ascii
 $Builds = Join-Path $Work 'install_builds.csv'   # not expected_builds.csv: the script would pick that up in later tests
 @('os,build,kb,released,files', "Windows Server 2025,26100.40000,KB5099999,2026-12-08,`"$Msu`"") | Set-Content -LiteralPath $Builds -Encoding Ascii
-$InstallEnv = @{ T_NOPENDING = '1'; T_SCCMNOCLIENT = 'web-01'; T_SCCMERROR = 'web-02'; T_INSTALLFAIL = 'web-02' }
+$InstallEnv = @{ T_NOPENDING = '1'; T_SCCMNOCLIENT = 'web-01'; T_SCCMERROR = 'web-02'; T_INSTALLFAIL = 'web-02'; T_SCCMWAITING = 'sql-01' }
 $R = Invoke-TestRun 'install' $InstallEnv -Extra "-Live -Force -InstallOnly -ExpectedBuildsPath '$Builds'"
 Assert-That ($R.Rows['web-01'].Action -eq 'Installed (reboot pending)') 'no SCCM client: installed' (Get-Actions $R)
 Assert-That ($R.Rows['web-02'].Action -like 'Install FAILED (0x800F0823*') 'SCCM error + DISM error: FAILED with the reason' (Get-Actions $R)
-Assert-That ($R.Rows['sql-01'].Action -eq 'Install skipped (SCCM client patches it)') 'working SCCM client: left alone' (Get-Actions $R)
+Assert-That ($R.Rows['sql-01'].Action -eq 'Install skipped (SCCM client patches it)') 'SCCM lists the update (waiting): left alone' (Get-Actions $R)
+Assert-That ($R.Rows['sql-02'].Action -eq 'Installed (reboot pending)') 'SCCM lists nothing although behind (not deployed): installed' (Get-Actions $R)
 Assert-That ($R.Console -notmatch 'TEST: REBOOT' -and $R.Console -notmatch 'Enter-SqlMaintenance') 'nothing rebooted, no SQL touched'
 Assert-That ($R.Code -eq 3 -and $R.Console -match 'Install .*FAILED') 'exit 3, ATTENTION names the failed install' "exit $($R.Code)"
 Assert-That (@(Get-ChildItem -LiteralPath $R.LockDir -File).Count -eq 0) 'run markers removed at the end'
 
 Write-Host '=== -InstallOnly dry run'
 $R = Invoke-TestRun 'install-dry' $InstallEnv -Extra "-InstallOnly -ExpectedBuildsPath '$Builds'"
-Assert-That ($R.Rows['web-01'].Action -eq 'DryRun (would install)' -and $R.Rows['web-02'].Action -eq 'DryRun (would install)') 'both would install' (Get-Actions $R)
+Assert-That ($R.Rows['web-01'].Action -eq 'DryRun (would install)' -and $R.Rows['web-02'].Action -eq 'DryRun (would install)' -and $R.Rows['sql-02'].Action -eq 'DryRun (would install)') 'all 3 would install' (Get-Actions $R)
+Assert-That ($R.Log -match 'Would copy and install .*not deployed to it') 'says why sql-02 gets it'
 Assert-That ($R.Console -notmatch 'TEST: INSTALL') 'nothing installed'
 
 Write-Host '=== -InstallOnly without update files'

@@ -434,9 +434,12 @@ Start and follow a run:
 ------------------------------------------------------------------------------
 6b. INSTALLING THE UPDATE WHERE SCCM DOES NOT (-InstallOnly)
 ------------------------------------------------------------------------------
-For servers that SCCM does not patch: no SCCM client, or the SCCM install
-of the month's update failed (SCCM state Error). The update files come
-from SCCM itself; nothing is downloaded from the internet.
+For servers that SCCM does not patch: no SCCM client, the SCCM install
+of the month's update failed (SCCM state Error), or the server is behind
+while SCCM lists no missing update for it - SCCM only lists updates that
+are deployed to the server, so the update is not deployed to its
+collection and SCCM will never install it. The update files come from
+SCCM itself; nothing is downloaded from the internet.
 
 How it works
   1. Update-ExpectedBuilds.ps1 (1.7.0 or newer) writes, next to each
@@ -455,7 +458,10 @@ How it works
        * its build is BEHIND the expected build of its Windows version
        * no update is already waiting for a reboot
        * SCCM state NoClient (no SCCM client) or Error (SCCM install
-         failed); a working SCCM client is left to SCCM
+         failed), or SCCM lists NO update at all ("SCCM: no missing
+         updates") although the build is behind. A server for which SCCM
+         lists any update (available, waiting for its maintenance window,
+         pending reboot) is left to SCCM.
        * the update files are readable from the admin host
   3. For those servers, all at once: the files are copied to
      C:\Windows\Temp\StagedReboot-Install\<KB> on the server (needs 3x
@@ -1006,6 +1012,10 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.16.0 -InstallOnly also installs on servers that are BEHIND while SCCM
+         lists no missing update ("SCCM: no missing updates"): the update
+         is not deployed to them, so SCCM never installs it. Servers for
+         which SCCM lists any update are still left to SCCM.
   2.15.2 -Debug mail result also in LOCAL_ONLY_real_names\debug_mail_result.txt
          with the SMTP server, the addresses and every SMTP error message
          (the run log is closed by then; a scheduled run has no console).
