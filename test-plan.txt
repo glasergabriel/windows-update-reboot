@@ -112,6 +112,13 @@ C1. msite dry run, with the debug mail
             you already know, e.g. a build BEHIND.)
           * The mail arrives with run.log, events.jsonl, summary_report.csv,
             summary_report.html and sanitizer_check.txt as attachments.
+          * <run folder>\LOCAL_ONLY_real_names\debug_mail_result.txt exists
+            and its last line says "debug files mailed" (2.15.2).
+          * Near the end of debug_bundle\run.log: "PowerShell error list:
+            N record(s) from this run ...; M older record(s) from before
+            the run left out", and no name from commands you typed in the
+            window before the run (2.15.1). Test it: run C1 in the same
+            window right after another command that failed.
   IF NOT  "!! Pre-flight <server>: SMB (TCP 445) not reachable" -> firewall
             or the server is down.
           "... SQL port TCP 1433 not reachable" -> see B1.
@@ -301,10 +308,18 @@ RESULTS (fill in)
 ------------------------------------------------------------------------------
   Test   Date        Admin host   Result / exit code   Notes
   A1-A4
+  A3     2026-12-08  admin host   104 passed (2.15.0)  Rerun with 2.15.2: 107
   B1
   B2
   B4
-  C1
+  C1     2026-12-08  admin host   exit 0, 0 blockers   2.15.0, msite_waves.example
+                                                       .csv (4 servers). Mail did not
+                                                       arrive (cause unknown,
+                                                       see B4). Debug log had
+                                                       errors from earlier
+                                                       commands with real names
+                                                       (fixed in 2.15.1).
+                                                       Rerun with 2.15.2.
   C2
   D1
   D3
