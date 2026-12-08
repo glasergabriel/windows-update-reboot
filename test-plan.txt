@@ -320,6 +320,11 @@ RESULTS (fill in)
                                                        commands with real names
                                                        (fixed in 2.15.1).
                                                        Rerun with 2.15.2.
+  C1     2026-12-08  admin host   exit 0, 0 blockers   2.15.2 rerun: debug mail
+                                                       arrived (5 files), leak
+                                                       check CLEAN, error list
+                                                       7 from this run, 249
+                                                       older left out. PASS.
   C2
   D1
   D3
