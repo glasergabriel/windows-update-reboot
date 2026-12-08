@@ -19,7 +19,7 @@ $Csv = Join-Path $Work 'waves.csv'
 
 # Runs the copy with the given T_* variables. Returns exit code, report rows by server, log text, console text.
 function Invoke-TestRun {
-    param([string]$Name, [hashtable]$Env = @{}, [string]$Extra = '-Live -Force', [scriptblock]$Before, [string]$CsvFile = $Csv)
+    param([string]$Name, [hashtable]$Env = @{}, [string]$Extra = '-Live -Force', [scriptblock]$Before, [string]$CsvFile = $Csv, [string]$Prelude = '')
     $Out  = Join-Path $Work "out_$Name"
     $Lock = Join-Path $Work "lock_$Name"
     $null = New-Item -Path $Out, $Lock -ItemType Directory -Force
@@ -27,7 +27,7 @@ function Invoke-TestRun {
     foreach ($K in $Vars.Keys) { Set-Item -Path "Env:$K" -Value $Vars[$K] }
     if ($Before) { & $Before $Lock }
     try {
-        $Console = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "& '$Copy' -CsvPath '$CsvFile' -OutputDir '$Out' -LogLevel Debug $Extra; exit `$LASTEXITCODE" 2>&1 | Out-String
+        $Console = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$Prelude& '$Copy' -CsvPath '$CsvFile' -OutputDir '$Out' -LogLevel Debug $Extra; exit `$LASTEXITCODE" 2>&1 | Out-String
         $Code = $LASTEXITCODE
     } finally {
         foreach ($K in $Vars.Keys) { Remove-Item -Path "Env:$K" -ErrorAction SilentlyContinue }
@@ -50,10 +50,11 @@ Assert-That (@(Get-ChildItem -LiteralPath $R.LockDir -File).Count -eq 0) 'run ma
 Assert-That ($R.Log -notmatch 'web-01|sql-01|corp\.example') 'debug log has no real names'
 
 Write-Host '=== Dry run'
-$R = Invoke-TestRun 'dryrun' -Extra ''
+$R = Invoke-TestRun 'dryrun' -Extra '' -Prelude "Write-Error 'oldhost-77 typed in this console before the run' -ErrorAction SilentlyContinue; "
 Assert-That (@($R.Rows.Values | Where-Object { $_.Action -eq 'DryRun (simulated)' }).Count -eq 4) 'all 4 simulated' (Get-Actions $R)
 Assert-That ($R.Log -match 'lock\.taken' -eq $false -and @(Get-ChildItem -LiteralPath $R.LockDir -File).Count -eq 0) 'no run markers written'
 Assert-That ($R.Code -eq 0) 'clean dry run: exit code 0 (no pre-flight blocker)' "exit $($R.Code)"
+Assert-That ($R.Log -notmatch 'oldhost-77' -and $R.Log -match '1 older record\(s\) from before the run left out') 'console errors from before the run not in the debug log'
 
 Write-Host '=== SQL error before any change'
 $R = Invoke-TestRun 'sql-untouched' @{ T_SQL = 'untouched' }

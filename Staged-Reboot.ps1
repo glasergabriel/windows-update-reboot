@@ -305,8 +305,12 @@ param(
 $ErrorActionPreference = "Continue"     # native exes (net/shutdown) + 2>&1 must not throw in 5.1
 $ProgressPreference    = "SilentlyContinue"
 $ConfirmPreference     = "None"
+# Newest error from BEFORE this run (the console's own history, e.g. other
+# commands with real names typed into this window): the end-of-run error list
+# stops at this record, so only this run's errors reach the debug log.
+$ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.15.0'
+$ScriptVersion = '2.15.1'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -3189,10 +3193,17 @@ function Complete-Run {
     }
     Unlock-AllServers
 
-    # Every error PowerShell recorded, including the ones the script handled
+    # Every error PowerShell recorded DURING THIS RUN, including the ones the
+    # script handled. Older records (from the console before the run) can hold
+    # names this run never registered, so the sanitizer could not hide them.
     try {
-        $Records = @($Error | Select-Object -First 300)
-        Write-Log "PowerShell error list holds $($Error.Count) record(s) (handled ones included); writing the newest $($Records.Count), oldest first." 'DEBUG' -Code 'run.errors'
+        $Records = New-Object System.Collections.Generic.List[object]
+        foreach ($R in @($Error)) {
+            if ($null -ne $ErrorMarker -and [object]::ReferenceEquals($R, $ErrorMarker)) { break }
+            $Records.Add($R)
+        }
+        $Older = $Error.Count - $Records.Count
+        Write-Log "PowerShell error list: $($Records.Count) record(s) from this run (handled ones included), oldest first; $Older older record(s) from before the run left out." 'DEBUG' -Code 'run.errors'
         for ($i = $Records.Count - 1; $i -ge 0; $i--) {
             $R   = $Records[$i]
             $Msg = if ($R -is [System.Management.Automation.ErrorRecord]) { "$($R.Exception.Message)" } else { "$R" }

@@ -1,5 +1,5 @@
 ==============================================================================
- TEST PLAN - Staged-Reboot 2.15.0 / Update-ExpectedBuilds 1.7.0
+ TEST PLAN - Staged-Reboot 2.15.1 / Update-ExpectedBuilds 1.7.0
  What to test on the real servers, in this order, with examples.
 ==============================================================================
 How to use it
@@ -23,7 +23,7 @@ A. ADMIN HOST SETUP (once per admin host, about 15 min)
 A1. The right versions are in place
   DO      Select-String -Path C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Pattern '^\$ScriptVersion'
           Select-String -Path C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -Pattern '- version'
-  EXPECT  $ScriptVersion = '2.15.0'  and  version 1.7.0
+  EXPECT  $ScriptVersion = '2.15.1'  and  version 1.7.0
   IF NOT  Copy these from the repository to C:\Scripts\stage-reboot:
           Staged-Reboot.ps1, Update-ExpectedBuilds.ps1,
           Install-StagedRebootTask.ps1, readme.txt, todo.txt, test-plan.txt,
@@ -45,7 +45,7 @@ A2. The local settings file
 A3. The tests pass on this host (no server is touched)
   DO      powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\stage-reboot\tests\Invoke-Tests.ps1
           $LASTEXITCODE
-  EXPECT  "104 passed, 0 failed" and exit code 0 (takes about 1 min).
+  EXPECT  "105 passed, 0 failed" and exit code 0 (takes 1-2 min).
   IF NOT  Send me the FAIL lines.
 
 A4. Failover Clustering module (only hosts that run SQL_AG waves)

@@ -986,6 +986,10 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.15.1 The error list at the end of the debug log holds only errors from
+         this run. Before, it also took errors from earlier commands typed
+         in the same PowerShell window, with server names the run never
+         registered, so the sanitizer could not hide them.
   2.15.0 App check after the reboot (section 7b): services (CSV column
          services; W3SVC by default in F5_Drain waves) and a URL (column
          checkurl) must be up within 10 min. An F5 node that fails stays
