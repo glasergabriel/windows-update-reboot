@@ -1,5 +1,5 @@
 ==============================================================================
- TEST PLAN - Staged-Reboot 2.15.1 / Update-ExpectedBuilds 1.7.0
+ TEST PLAN - Staged-Reboot 2.15.2 / Update-ExpectedBuilds 1.7.0
  What to test on the real servers, in this order, with examples.
 ==============================================================================
 How to use it
@@ -23,7 +23,7 @@ A. ADMIN HOST SETUP (once per admin host, about 15 min)
 A1. The right versions are in place
   DO      Select-String -Path C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Pattern '^\$ScriptVersion'
           Select-String -Path C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -Pattern '- version'
-  EXPECT  $ScriptVersion = '2.15.1'  and  version 1.7.0
+  EXPECT  $ScriptVersion = '2.15.2'  and  version 1.7.0
   IF NOT  Copy these from the repository to C:\Scripts\stage-reboot:
           Staged-Reboot.ps1, Update-ExpectedBuilds.ps1,
           Install-StagedRebootTask.ps1, readme.txt, todo.txt, test-plan.txt,
@@ -45,7 +45,7 @@ A2. The local settings file
 A3. The tests pass on this host (no server is touched)
   DO      powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\stage-reboot\tests\Invoke-Tests.ps1
           $LASTEXITCODE
-  EXPECT  "105 passed, 0 failed" and exit code 0 (takes 1-2 min).
+  EXPECT  "107 passed, 0 failed" and exit code 0 (takes 1-2 min).
   IF NOT  Send me the FAIL lines.
 
 A4. Failover Clustering module (only hosts that run SQL_AG waves)
@@ -81,6 +81,23 @@ B3. The Windows 11 client is out of mdev_waves.csv (todo.txt section 2)
           one line and keeps mdev_waves.csv.bak).
   EXPECT  "Removed <name>".
 
+B4. The mail relay, by hand (when the -Debug mail does not arrive)
+  DO      $S = Import-PowerShellDataFile C:\Scripts\stage-reboot\Staged-Reboot.settings.psd1
+          Send-MailMessage -SmtpServer $S.MailSmtpServer -From $S.MailFrom -To $S.MailTo -Subject 'relay test 1' -Body 'no attachment'
+          'test' | Set-Content $env:TEMP\relaytest.log
+          Send-MailMessage -SmtpServer $S.MailSmtpServer -From $S.MailFrom -To $S.MailTo -Subject 'relay test 2' -Body 'one .log file' -Attachments $env:TEMP\relaytest.log
+  EXPECT  No error, and both mails arrive (look in spam too).
+  IF NOT  Error "Unable to relay" / "5.7.1" -> the relay does not send
+            to outside addresses from this host: ask the mail team, or
+            use an internal MailTo.
+          Error "Unable to connect" -> TCP 25 to the relay is blocked or
+            the name is wrong:  Test-NetConnection <relay> -Port 25
+          No error, test 1 arrives, test 2 does not -> a gateway drops
+            attachments (.log/.jsonl/.csv/.html): ask the mail team.
+          No error, nothing arrives -> the receiver drops it, often SPF /
+            DMARC of the MailFrom domain: use a MailFrom the mail team
+            says may send outside, or an internal MailTo.
+
 
 ------------------------------------------------------------------------------
 C. DRY RUNS = PRE-FLIGHT (the day before each live run, changes nothing)
@@ -103,8 +120,12 @@ C1. msite dry run, with the debug mail
           "... F5 health file not found" -> wrong -F5HealthRelPath, or the
             server is not really behind the F5.
           "... app check already fails" -> see E.
-          No mail: the console says why ("mail NOT sent - ..."): relay,
-            MailFrom/MailTo, or the leak check was not CLEAN.
+          No mail: open <run folder>\LOCAL_ONLY_real_names\debug_mail_result.txt
+            (same text as the console line, plus SMTP server, addresses
+            and the full SMTP error). "mail NOT sent" -> settings or the
+            leak check. "mail FAILED" -> the SMTP error says why. "mailed"
+            but nothing arrives (check spam too) -> the relay took it and
+            dropped it: see B4.
 
 C2. mdev dry run - the same as C1 with mdev_waves.csv
   EXPECT  Additionally: 0 "Skipped (reboot state unknown)", no Windows 11
@@ -282,6 +303,7 @@ RESULTS (fill in)
   A1-A4
   B1
   B2
+  B4
   C1
   C2
   D1

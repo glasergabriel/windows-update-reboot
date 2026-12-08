@@ -310,7 +310,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.15.1'
+$ScriptVersion = '2.15.2'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -3140,15 +3140,28 @@ function Write-HtmlReport {
 function Send-DebugMail {
     param([bool]$Clean)
     if (-not $MailDebug) { return }
+    # The result goes to the console AND to debug_mail_result.txt in the
+    # LOCAL_ONLY folder (the run log is closed by now, and a scheduled task
+    # has no console). Local only: it names the relay and the addresses.
+    $Say = {
+        param([string]$Text, [string]$Color, [string[]]$Details = @())
+        Write-Host "  -Debug: $Text" -ForegroundColor $Color
+        try {
+            $Lines = @("$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $Text") + @($Details | ForEach-Object { "    $_" })
+            [System.IO.File]::AppendAllText((Join-Path $LocalDir 'debug_mail_result.txt'), ($Lines -join "`r`n") + "`r`n")
+        } catch {}
+    }
     $Missing = @('MailSmtpServer', 'MailFrom', 'MailTo' | Where-Object { -not $LocalSettings[$_] })
     if ($Missing.Count -gt 0) {
-        Write-Host "  -Debug: mail NOT sent - $($Missing -join ', ') missing in $SettingsPath (see Staged-Reboot.settings.example.psd1)." -ForegroundColor Yellow
+        & $Say "mail NOT sent - $($Missing -join ', ') missing in $SettingsPath (see Staged-Reboot.settings.example.psd1)." 'Yellow'
         return
     }
     if (-not $Clean) {
-        Write-Host "  -Debug: mail NOT sent - the leak check found possible real names or addresses. See $LeakReportPath" -ForegroundColor Red
+        & $Say "mail NOT sent - the leak check found possible real names or addresses. See $LeakReportPath" 'Red'
         return
     }
+    $Where = @("SMTP server: $($LocalSettings.MailSmtpServer) port $(if ($LocalSettings.MailPort) { [int]$LocalSettings.MailPort } else { 25 }) SSL $([bool]$LocalSettings.MailUseSsl)",
+               "From: $($LocalSettings.MailFrom)", "To: $(@($LocalSettings.MailTo) -join ', ')")
     try {
         # Smallest files first, up to 20 MB in all (common mail size limits)
         $Attach = New-Object System.Collections.Generic.List[string]
@@ -3177,9 +3190,20 @@ function Send-DebugMail {
         }
         if ($LocalSettings.MailUseSsl) { $Mail.UseSsl = $true }
         Send-MailMessage @Mail
-        Write-Host "  -Debug: debug files mailed ($($Attach.Count) file(s), $([math]::Round($Sum / 1KB)) KB)." -ForegroundColor Green
+        & $Say "debug files mailed ($($Attach.Count) file(s), $([math]::Round($Sum / 1KB)) KB)." 'Green' ($Where + @(
+            'The SMTP server accepted the mail. If it never arrives, that server or a mail gateway after it dropped it',
+            '(e.g. no relay to outside addresses, attachment types blocked, or the From domain fails SPF/DMARC at the receiver).',
+            "Attached: $(@($Attach | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -join ', ')"))
     } catch {
-        Write-Host "  -Debug: mail FAILED: $(Get-InnermostMessage $_.Exception)" -ForegroundColor Red
+        # Every message in the chain plus the SMTP status code, if there is one
+        $Chain = New-Object System.Collections.Generic.List[string]
+        $E = $_.Exception
+        while ($null -ne $E) {
+            $Code = if ($E -is [System.Net.Mail.SmtpException]) { " (SMTP status $($E.StatusCode))" } else { '' }
+            $Chain.Add("$($E.GetType().Name)$Code`: $("$($E.Message)".Trim())")
+            $E = $E.InnerException
+        }
+        & $Say "mail FAILED: $(Get-InnermostMessage $_.Exception)" 'Red' ($Where + @($Chain))
     }
 }
 

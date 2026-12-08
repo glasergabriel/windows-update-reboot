@@ -313,6 +313,14 @@ the top shows every wave in run order with its servers.
                                    MailUseSsl     = $false   (optional)
                                  Missing settings or a failed send: a line
                                  on the console, the run is not affected.
+                                 The same result, with the SMTP server, the
+                                 addresses and the full SMTP error, is in
+                                 LOCAL_ONLY_real_names\debug_mail_result.txt
+                                 (also for scheduled runs). "mailed" means
+                                 the SMTP server took it; if it never
+                                 arrives, the relay or a gateway after it
+                                 dropped it (outside addresses, attachment
+                                 types, SPF/DMARC of the From domain).
                                  Over 20 MB in all: the biggest files stay
                                  out (named in the mail).
 
@@ -986,6 +994,9 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.15.2 -Debug mail result also in LOCAL_ONLY_real_names\debug_mail_result.txt
+         with the SMTP server, the addresses and every SMTP error message
+         (the run log is closed by then; a scheduled run has no console).
   2.15.1 The error list at the end of the debug log holds only errors from
          this run. Before, it also took errors from earlier commands typed
          in the same PowerShell window, with server names the run never

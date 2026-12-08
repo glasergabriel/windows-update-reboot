@@ -108,7 +108,7 @@ Assert-That (Test-Path (Get-LockPath 'srv4')) "end of run: other run's marker le
 Remove-Item -LiteralPath $LockDir -Recurse -Force
 
 Write-Host '=== -Debug mail'
-$BundleDir = New-TestDir 'bundle'
+$BundleDir = New-TestDir 'bundle'; $LocalDir = New-TestDir 'local'; $MailResult = Join-Path $LocalDir 'debug_mail_result.txt'
 'log' | Set-Content (Join-Path $BundleDir 'run.log'); 'x' | Set-Content (Join-Path $BundleDir 'summary_report.csv')
 $SettingsPath = 'settings.psd1'; $LeakReportPath = 'sanitizer_check.txt'; $ScriptVersion = 'test'; $RunMode = 'LIVE'; $CsvTag = 'waves'; $RunId = 'RUN-A'
 $RunWatch = [Diagnostics.Stopwatch]::StartNew(); $script:RunCompleted = $true; $script:ExitCode = 3
@@ -125,7 +125,13 @@ $LocalSettings = @{ MailSmtpServer = 'smtp.test'; MailFrom = 'from@test'; MailTo
 $M = $script:Mails[0]
 Assert-That ($script:Mails.Count -eq 1 -and @($M.Attachments).Count -eq 2 -and @($M.Attachments | Where-Object { $_ -like '*.zip' }).Count -eq 0) 'clean run with -Debug: each bundle file attached, no zip'
 Assert-That ($M.Subject -like '*ATTENTION REQUIRED' -and $M.Port -eq 25 -and "$($M.To)" -eq 'to@test') 'subject has the result, port 25, address from the settings file' $M.Subject
-Remove-Item -LiteralPath $BundleDir -Recurse -Force
+$Text = [System.IO.File]::ReadAllText($MailResult)
+Assert-That ($Text -match 'missing in' -and $Text -match 'leak check' -and $Text -match 'debug files mailed' -and $Text -match 'SMTP server: smtp\.test port 25') 'each mail result also written to debug_mail_result.txt (local only)' $Text
+function Send-MailMessage { param($SmtpServer, $Port, $From, $To, $Subject, $Body, $Attachments, [switch]$UseSsl, $ErrorAction) throw (New-Object System.Net.Mail.SmtpException ([System.Net.Mail.SmtpStatusCode]::MailboxUnavailable), 'Mailbox unavailable. 5.7.1 Unable to relay') }
+Remove-Item -LiteralPath $MailResult; Send-DebugMail -Clean $true
+$Text = [System.IO.File]::ReadAllText($MailResult)
+Assert-That ($Text -match 'mail FAILED: Mailbox unavailable' -and $Text -match 'SMTP status MailboxUnavailable' -and $Text -match 'To: to@test') 'SMTP refusal: reason and status code in debug_mail_result.txt' $Text
+Remove-Item -LiteralPath $BundleDir, $LocalDir -Recurse -Force
 
 Write-Host '=== -InstallOnly: who gets the install'
 . ([scriptblock]::Create((Get-FunctionText 'Get-InstallDecision', 'ConvertFrom-DismExitCode', 'Select-DismPackages')))
