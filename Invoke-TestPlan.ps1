@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Invoke-TestPlan.ps1 - version 1.0.0
+# Invoke-TestPlan.ps1 - version 1.1.0
 <#
 .SYNOPSIS
     Runs every test of test-plan.txt that changes NOTHING on a server, in
@@ -12,6 +12,9 @@
       A3  the unit and full-run tests (tests\Invoke-Tests.ps1)
       A4  FailoverClusters module (needed only when a CSV has SQL_AG waves)
       B1  SQL port of every SQL_AG node (from the pre-flight of C)
+      B2  with -SqlCredential / -SqlCredentialFile: the SQL account logs on
+          to SQL on every SQL_AG node and has the 3 permissions the script
+          needs (SQL only - the account needs no Windows rights)
       B3  no Windows client OS in a waves CSV (from the report of C)
       B4  mail relay test - only with -RelayTest (sends 2 test mails)
       C1+ one DRY RUN per CSV, with -Debug (debug mail) unless -NoMail:
@@ -47,6 +50,13 @@
 .PARAMETER NoMail
     Dry runs without -Debug: no debug mail.
 
+.PARAMETER SqlCredential
+    The domain account for SQL (DOMAIN\sqluser, asks for the password), as
+    for Staged-Reboot.ps1. Runs B2 and the dry runs with it.
+
+.PARAMETER SqlCredentialFile
+    The same from an Export-Clixml file (Staged-Reboot.ps1 -SqlCredentialFile).
+
 .PARAMETER RelayTest
     B4: send two test mails (without and with an attachment) through the
     relay in the settings file.
@@ -55,8 +65,13 @@
     .\Invoke-TestPlan.ps1
     .\Invoke-TestPlan.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv
     .\Invoke-TestPlan.ps1 -CsvPath .\msite_waves.csv, .\mdev_waves.csv -SiteServer <sccm server> -RelayTest
+    .\Invoke-TestPlan.ps1 -CsvPath .\mdev_waves.csv -SqlCredential DOMAIN\sqluser
 
 .NOTES
+    With -SqlCredential the dry runs of C use the same account (through a
+    DPAPI-encrypted credential file in LOCAL_ONLY_real_names, deleted at the
+    end). The account is tried once per node; after a rejected logon it is
+    not tried again (no AD lockout).
     Exit code: 0 = all automatic tests passed, 3 = warnings only (read them),
     1 = at least one test FAILED.
     Windows PowerShell 5.1. Keep this file pure ASCII.
@@ -68,11 +83,15 @@ param(
     [string]$OutputDir = $PSScriptRoot,
     [switch]$SkipUnitTests,
     [switch]$NoMail,
-    [switch]$RelayTest
+    [switch]$RelayTest,
+    [System.Management.Automation.PSCredential]
+    [System.Management.Automation.Credential()]
+    $SqlCredential = [System.Management.Automation.PSCredential]::Empty,
+    [string]$SqlCredentialFile
 )
 
 $ErrorActionPreference = 'Continue'
-$PlanVersion  = '1.0.0'
+$PlanVersion  = '1.1.0'
 $Here         = $PSScriptRoot
 $MainScript   = Join-Path $Here 'Staged-Reboot.ps1'
 $BuildsScript = Join-Path $Here 'Update-ExpectedBuilds.ps1'
@@ -230,6 +249,95 @@ else { Add-Result 'A4' 'INFO' 'FailoverClusters module missing - only needed for
 # B4. Mail relay (opt-in: it sends mail)
 # ------------------------------------------------------------------------------
 Write-Part 'B. KNOWN PROBLEMS (B1 and B3 come from the dry runs below)'
+
+# B2: the SQL account, on SQL only. Same logon as Staged-Reboot.ps1 (code taken
+# from it): a network-only logon (runas /netonly), then Windows authentication
+# to SQL over TCP. Port checked first, one try per node, none after a rejection.
+$SqlCred = $null
+if ($SqlCredentialFile) {
+    try { $SqlCred = Import-Clixml -LiteralPath $SqlCredentialFile -ErrorAction Stop }
+    catch { Add-Result 'B2' 'FAIL' "SQL credential file not readable: $($_.Exception.Message) (only the user that created it, on this computer, can read it)" }
+} elseif ($SqlCredential -ne [System.Management.Automation.PSCredential]::Empty) { $SqlCred = $SqlCredential }
+$SqlCredPath = ''
+$SqlTargets = New-Object System.Collections.Generic.List[object]
+foreach ($C in $Csvs) {
+    $RowNo = 1
+    foreach ($R in $C.Rows) {
+        $RowNo++
+        if ($R.wave -notlike '*SQL_AG*') { continue }
+        $Inst = if ($R.PSObject.Properties['sqlinstance'] -and "$($R.sqlinstance)".Trim()) { "$($R.sqlinstance)".Trim() } else { "$($R.servername)".Trim() }
+        $HostPart = $Inst; $Rest = ''
+        if ($Inst -match '^([^\\,]+)(.*)$') { $HostPart = $Matches[1]; $Rest = $Matches[2] }
+        if ($Settings -and $Settings.DomainSuffix -and $HostPart -notlike '*.*') { $HostPart += '.' + "$($Settings.DomainSuffix)".TrimStart('.') }
+        $Inst = "$HostPart$Rest"
+        if (@($SqlTargets | Where-Object { $_.Instance -eq $Inst }).Count) { continue }
+        $SqlTargets.Add([pscustomobject]@{ Instance = $Inst; Host = $HostPart; Label = "SQL node $($SqlTargets.Count + 1) ($($C.Name) row $RowNo)" })
+    }
+}
+if (-not $SqlCred) {
+    Add-Result 'B2' 'SKIP' 'No -SqlCredential / -SqlCredentialFile given (SQL then uses the logged-on user)'
+} elseif ($SqlTargets.Count -eq 0) {
+    Add-Result 'B2' 'SKIP' 'No SQL_AG wave in these CSVs'
+} else {
+    $SqlUser = $SqlCred.UserName
+    Add-MaskName $SqlUser; Add-MaskName (($SqlUser -replace '^[^\\]+\\', '') -replace '@.*$', '')
+    try {
+        $Ast = [System.Management.Automation.Language.Parser]::ParseFile($MainScript, [ref]$null, [ref]$null)
+        $Parts = @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $N.Name -in 'Invoke-LogonUser', 'Get-InnermostMessage' }, $true) | ForEach-Object { $_.Extent.Text })
+        $Parts += @($Ast.FindAll({ param($N) $N -is [System.Management.Automation.Language.AssignmentStatementAst] -and $N.Left.Extent.Text -eq '$LogonUserCode' }, $true) | Select-Object -First 1 | ForEach-Object { $_.Extent.Text })
+        . ([scriptblock]::Create($Parts -join "`r`n"))
+        if (-not ('StagedRebootLogon' -as [type])) { Add-Type -TypeDefinition $LogonUserCode }
+        $Token = Invoke-LogonUser -Credential $SqlCred -LogonType 9 -Provider 3
+        try { $SqlId = New-Object System.Security.Principal.WindowsIdentity($Token) } finally { $null = [StagedRebootLogon]::CloseHandle($Token) }
+    } catch {
+        $SqlId = $null
+        Add-Result 'B2' 'FAIL' "Network logon of the SQL account failed: $($_.Exception.Message)"
+    }
+    $Rejected = ''
+    $Query = "SELECT SUSER_SNAME() AS login_name, IS_SRVROLEMEMBER('sysadmin') AS is_sysadmin, " +
+             "HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE') AS view_server_state, " +
+             "HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY DEFINITION') AS view_any_definition, " +
+             "HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER ANY AVAILABILITY GROUP') AS alter_any_ag"
+    foreach ($T in $SqlTargets) {
+        if (-not $SqlId) { break }
+        if ($Rejected) { Add-Result 'B2' 'SKIP' "$($T.Label): not tried - the account was rejected before (no AD lockout)"; continue }
+        $Port = if ($T.Instance -match ',(\d+)$') { [int]$Matches[1] } elseif ($T.Instance -match '\\') { 0 } else { 1433 }
+        if ($Port) {
+            $Tcp = New-Object System.Net.Sockets.TcpClient
+            try { $Open = $Tcp.BeginConnect($T.Host, $Port, $null, $null).AsyncWaitHandle.WaitOne(3000) -and $Tcp.Connected } catch { $Open = $false } finally { $Tcp.Close() }
+            if (-not $Open) { Add-Result 'B2' 'FAIL' "$($T.Label): TCP $Port not reachable - account NOT used (see B1)"; continue }
+        }
+        $B = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+        $B['Data Source'] = "tcp:$($T.Instance)"; $B['Initial Catalog'] = 'master'; $B['Integrated Security'] = $true
+        $B['Connect Timeout'] = 10; $B['Application Name'] = 'Staged-Reboot test plan'
+        $Conn = New-Object System.Data.SqlClient.SqlConnection($B.ConnectionString)
+        try {
+            $Imp = $SqlId.Impersonate()
+            try { $Conn.Open() } finally { $Imp.Undo() }
+            $Cmd = $Conn.CreateCommand(); $Cmd.CommandText = $Query; $Cmd.CommandTimeout = 15
+            $Rd = $Cmd.ExecuteReader(); $null = $Rd.Read()
+            $Login = [string]$Rd['login_name']; $Sa = [int]$Rd['is_sysadmin'] -eq 1
+            $Perm = [ordered]@{ 'VIEW SERVER STATE' = [int]$Rd['view_server_state'] -eq 1; 'VIEW ANY DEFINITION' = [int]$Rd['view_any_definition'] -eq 1; 'ALTER ANY AVAILABILITY GROUP' = [int]$Rd['alter_any_ag'] -eq 1 }
+            $Rd.Close()
+            $Same = $Login -ieq $SqlUser -or (($Login -replace '^[^\\]+\\', '') -ieq ($SqlUser -replace '^[^\\]+\\', '' -replace '@.*$', ''))
+            $Missing = @($Perm.Keys | Where-Object { -not $Perm[$_] })
+            $Text = "$($T.Label): logged on to SQL as $(if ($Same) { 'the SQL account' } else { 'ANOTHER login (not the SQL account)' })$(if ($Sa) { ', sysadmin' }); " + (($Perm.Keys | ForEach-Object { "$_ $(if ($Perm[$_]) { 'yes' } else { 'NO' })" }) -join ', ')
+            if (-not $Same) { Add-Result 'B2' 'FAIL' $Text }
+            elseif ($Missing.Count) { Add-Result 'B2' 'FAIL' $Text @("Missing on this replica: GRANT $($Missing -join ', ') TO [DOMAIN\account];  (ALTER can also be per AG: GRANT ALTER ON AVAILABILITY GROUP::[AGName])") }
+            else { Add-Result 'B2' 'PASS' $Text }
+        } catch {
+            $E = $_.Exception; while ($E.InnerException) { $E = $E.InnerException }
+            $Why = "$($E.Message)".Trim()
+            if ($Why -match 'untrusted domain|user name or password is incorrect|logon failure|locked|password has expired|disabled') { $Rejected = $Why }   # AD side: stop (lockout); "Login failed" is SQL side: try the next replica
+            Add-Result 'B2' 'FAIL' "$($T.Label): $Why" $(if ($Why -match 'Login failed') { @('SQL has no login for this account on this replica: CREATE LOGIN [DOMAIN\account] FROM WINDOWS; plus the 3 GRANTs') })
+        } finally { $Conn.Dispose() }
+    }
+    # The same account for the dry runs: DPAPI file, readable only by this user here
+    if ($SqlId -and -not $Rejected) {
+        $SqlCredPath = Join-Path $LocalDir 'sql.cred.xml'
+        $SqlCred | Export-Clixml -LiteralPath $SqlCredPath
+    }
+}
 if (-not $RelayTest) { Add-Result 'B4' 'SKIP' 'Relay test not asked for (-RelayTest sends 2 test mails)' }
 elseif (-not $Settings -or -not $Settings.MailSmtpServer -or -not $Settings.MailFrom -or -not $Settings.MailTo) { Add-Result 'B4' 'FAIL' 'MailSmtpServer, MailFrom or MailTo missing in the settings file' }
 else {
@@ -262,7 +370,8 @@ $First = $true
 foreach ($C in $Csvs) {
     $Id = "C:$($C.Tag)"
     Write-Host "  ...  dry run of $($C.Name) ($($C.Rows.Count) rows)$(if (-not $NoMail) { ' with -Debug mail' })" -ForegroundColor Gray
-    $D = Invoke-DryRun -Csv $C.Path -Tag "C_$($C.Tag)" -Extra $(if ($NoMail) { '' } else { '-Debug' }) -LeakTest:$First
+    $Extra = @($(if (-not $NoMail) { '-Debug' }), $(if ($SqlCredPath) { "-SqlCredentialFile $(Get-Quoted $SqlCredPath)" })) -join ' '
+    $D = Invoke-DryRun -Csv $C.Path -Tag "C_$($C.Tag)" -Extra $Extra -LeakTest:$First
     $First = $false
     if (-not $D.Dir -or -not $D.Log) {
         Add-Result 'C' 'FAIL' "$($C.Name): the dry run stopped before it wrote a log (exit $($D.Code)) - see LOCAL_ONLY_real_names\console_C_$($C.Tag).txt"
@@ -310,6 +419,7 @@ foreach ($C in $Csvs) {
         Add-Result 'C3' 'INFO' "$($C.Name): $Col" $Lines
     }
 }
+if ($SqlCredPath) { Remove-Item -LiteralPath $SqlCredPath -Force -ErrorAction SilentlyContinue }
 Add-Result 'C4' 'SKIP' 'Run lock - by hand during a LIVE run (test-plan.txt C4)'
 
 # ------------------------------------------------------------------------------
@@ -362,7 +472,7 @@ foreach ($Tk in $Tasks) {
 # By hand + summary
 # ------------------------------------------------------------------------------
 Write-Part 'BY HAND (reboot, install, write a file or need a password - see test-plan.txt)'
-foreach ($M in @('B2  SQL account test with net use (password)', 'D4  first live install on ONE server', 'D5  reboot it with the normal run',
+foreach ($M in @('D4  first live install on ONE server', 'D5  reboot it with the normal run',
                  'E1  service names and URL by hand', 'E4  first live F5 wave', 'F1  two non-critical servers live', 'F3  SQL_AG wave live',
                  'F4  the full monthly run', 'G2  create the gMSA + task', 'G4  LIVE task')) {
     Write-Host "  $M" -ForegroundColor Gray
@@ -375,7 +485,7 @@ $Summary = "PASS $($Count.PASS), WARN $($Count.WARN), FAIL $($Count.FAIL), SKIP 
 $Lines = New-Object System.Collections.Generic.List[string]
 $Lines.Add("TEST PLAN RUN $Stamp - Invoke-TestPlan $PlanVersion - $VText")
 $Lines.Add("CSV(s): $(($Csvs | ForEach-Object { "$($_.Name) ($($_.Rows.Count) rows)" }) -join ', ')")
-$Lines.Add("Options: SiteServer $([bool]$SiteServer), SkipUnitTests $([bool]$SkipUnitTests), NoMail $([bool]$NoMail), RelayTest $([bool]$RelayTest)")
+$Lines.Add("Options: SiteServer $([bool]$SiteServer), SkipUnitTests $([bool]$SkipUnitTests), NoMail $([bool]$NoMail), RelayTest $([bool]$RelayTest), SqlCredential $([bool]$SqlCred)")
 $Lines.Add($Summary)
 $Lines.Add('')
 foreach ($R in $Results) {

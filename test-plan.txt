@@ -13,12 +13,14 @@ How to use it
       0 = SUCCESS, 1 = stopped before any change, 2 = fatal error,
       3 = ATTENTION REQUIRED (the summary says why).
   * ALL AT ONCE: Invoke-TestPlan.ps1 runs every test here that changes
-    nothing (A1-A4, B1, B3, B4 with -RelayTest, C1-C3 per CSV, D1 with
+    nothing (A1-A4, B1, B2 with -SqlCredential, B3, B4 with -RelayTest, C1-C3 per CSV, D1 with
     -SiteServer, D3, G1, G3) and writes ONE sanitized file to send back:
       C:\Scripts\stage-reboot\Invoke-TestPlan.ps1
       C:\Scripts\stage-reboot\Invoke-TestPlan.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv, C:\Scripts\stage-reboot\mdev_waves.csv -SiteServer <sccm server> -RelayTest
     Default CSVs: msite_waves.csv and mdev_waves.csv next to it. Options:
-    -SkipUnitTests, -NoMail (no -Debug mail), -OutputDir. Takes 3-10 min.
+    -SqlCredential DOMAIN\sqluser or -SqlCredentialFile (B2 + dry runs with
+    that SQL account), -SkipUnitTests, -NoMail (no -Debug mail),
+    -OutputDir. Takes 3-10 min.
     Send back: <OutputDir>\TestPlan_<time>\testplan_results.txt. Exit 0 =
     all passed, 3 = warnings, 1 = something FAILED. The tests that reboot,
     install, write a file or need a password stay by hand (listed at the end).
@@ -80,12 +82,36 @@ B1. SQL port from the admin host (open problem in todo.txt section 3)
           Another port: put it in the CSV column sqlinstance, e.g.
             sql-01,Wave3_SQL_AG,sql-01.corp.example,14330
 
-B2. The SQL account (only if you use -SqlCredential / -SqlCredentialFile)
-  DO      net use \\sql-01.corp.example\IPC$ /user:DOMAIN\sqluser *
-          net use \\sql-01.corp.example\IPC$ /delete
-  EXPECT  "The command completed successfully."
-  IF NOT  Error 1326 = wrong name/password, or that domain is not trusted
-          from here. One try = one bad-password count: do not repeat it.
+B2. The SQL account ON SQL (only if you use -SqlCredential / -SqlCredentialFile)
+  The account is a domain account (DOMAIN\sqluser) with rights ONLY in SQL.
+  It needs NO Windows rights: not admin, no logon right, on no server and
+  not on the admin host. The script uses it like "runas /netonly", for the
+  SQL connections only; cluster, checks and reboots use the logged-on admin.
+  So do NOT test it with "net use" or any Windows logon: that can fail
+  although SQL works.
+  DO      C:\Scripts\stage-reboot\Invoke-TestPlan.ps1 -CsvPath C:\Scripts\stage-reboot\mdev_waves.csv -SqlCredential DOMAIN\sqluser
+          (asks for the password; logs on to SQL once per SQL_AG node and
+          reads the account's permissions; the dry run then uses it too)
+          Or by hand, for one node:
+            runas /netonly /user:DOMAIN\sqluser powershell.exe
+            In the new window:
+            $C = New-Object System.Data.SqlClient.SqlConnection 'Data Source=tcp:sql-01.corp.example,1433;Initial Catalog=master;Integrated Security=True;Connect Timeout=10'
+            $C.Open(); $Q = $C.CreateCommand()
+            $Q.CommandText = "SELECT SUSER_SNAME(), HAS_PERMS_BY_NAME(NULL,NULL,'VIEW SERVER STATE'), HAS_PERMS_BY_NAME(NULL,NULL,'VIEW ANY DEFINITION'), HAS_PERMS_BY_NAME(NULL,NULL,'ALTER ANY AVAILABILITY GROUP')"
+            $R = $Q.ExecuteReader(); $null = $R.Read(); 0..3 | ForEach-Object { $R[$_] }; $C.Close()
+  EXPECT  Per node: "B2 PASS SQL node N: logged on to SQL as the SQL account;
+          VIEW SERVER STATE yes, VIEW ANY DEFINITION yes, ALTER ANY
+          AVAILABILITY GROUP yes". By hand: DOMAIN\sqluser, 1, 1, 1.
+  IF NOT  "Login failed for user ..." -> no SQL login on that replica. On
+            EVERY replica: CREATE LOGIN [DOMAIN\sqluser] FROM WINDOWS; and
+            the 3 GRANTs (readme section 3).
+          A permission "NO" -> GRANT it on that replica.
+          "logged on as ANOTHER login" -> SQL saw a different account
+            (runas /netonly not used, or a group login): check the name.
+          "user name or password is incorrect" -> wrong password. It is
+            not tried on the other nodes (no AD lockout): fix it first.
+          "untrusted domain" -> the SQL server's domain does not trust the
+            account's domain.
 
 B3. The Windows 11 client is out of mdev_waves.csv (todo.txt section 2)
   DO      Run the command block in todo.txt section 2 (it removes exactly

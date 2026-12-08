@@ -161,6 +161,10 @@ SQL with another domain account (-SqlCredential / -SqlCredentialFile)
   PowerShell asks for the password. The SQL permissions above are then
   needed for THAT account. Cluster, server checks and reboots still use the
   logged-on user.
+  The account needs NO Windows rights (not admin, no logon right on the
+  SQL servers or on this host): only the SQL login and the GRANTs above,
+  on every replica. Test it on SQL, not with "net use" (test-plan.txt B2):
+    .\Invoke-TestPlan.ps1 -CsvPath .\mdev_waves.csv -SqlCredential DOMAIN\sqluser
   Scheduled runs (-Force): save the credential once, logged on as the
   account that runs the task, on the same host:
     Get-Credential DOMAIN\sqluser | Export-Clixml C:\Scripts\stage-reboot\sql.cred

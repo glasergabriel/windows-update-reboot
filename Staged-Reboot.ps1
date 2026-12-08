@@ -89,6 +89,8 @@
     cmdlets, the server checks and the reboots still use the logged-on user.
     The password is checked once at the start when this host's domain can
     check it; otherwise a wrong password shows at the first SQL connection.
+    The account needs NO Windows rights (not admin, no logon right on any
+    server or on this host): only a SQL login with the GRANTs in NOTES.
 
 .PARAMETER SqlCredentialFile
     The same account from a file, for scheduled runs (-Force). Create it
