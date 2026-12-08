@@ -371,7 +371,11 @@ RESULTS (fill in)
   A1-A4
   A3     2026-12-08  admin host   104 passed (2.15.0)  Rerun with 2.15.2: 108
   B1
-  B2
+  B2     2026-12-08  admin host   PASS (in C dry run)  PRE, -SqlCredentialFile:
+                                                       password checked, SQL 3/3
+                                                       nodes connect with the SQL
+                                                       account, AG HEALTHY, 55/55
+                                                       databases failover-ready.
   B4
   C1     2026-12-08  admin host   exit 0, 0 blockers   2.15.0, msite_waves.example
                                                        .csv (4 servers). Mail did not
@@ -412,8 +416,21 @@ RESULTS (fill in)
                                                        "no missing updates". D1:
                                                        RPC to site server failed.
                                                        Files missing (copy all).
+  TP2    2026-12-08  admin host   PRE, exit 3 (C, D3)  With the SQL account: SQL
+                                                       works (see B2). Leak check
+                                                       CLEAN (both runs). The 3
+                                                       SQL nodes: update waiting
+                                                       for a reboot since Aug
+                                                       (the run reboots them).
+                                                       Still 2 servers BEHIND with
+                                                       SCCM "no missing updates"
+                                                       (D3 skips them: SCCM
+                                                       client present).
   D1
-  D3
+  D3     2026-12-08  admin host   exit 3, dry run      PRE: 0 to install; the 2
+                                                       BEHIND servers "Install
+                                                       skipped (SCCM client
+                                                       patches it)".
   D4
   E3
   E4
