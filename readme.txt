@@ -86,6 +86,8 @@ reboots every server in the CSV.
                              against fake servers (Stubs.ps1).
   test-plan.txt              What to test on the real servers, in order,
                              with example commands.
+  Invoke-TestPlan.ps1        Runs every test of test-plan.txt that changes
+                             nothing, writes one sanitized result file.
   readme.txt                 This file.
 
 Full built-in help:

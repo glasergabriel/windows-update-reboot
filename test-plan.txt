@@ -12,6 +12,16 @@ How to use it
   * After any test, $LASTEXITCODE shows the exit code of the last run:
       0 = SUCCESS, 1 = stopped before any change, 2 = fatal error,
       3 = ATTENTION REQUIRED (the summary says why).
+  * ALL AT ONCE: Invoke-TestPlan.ps1 runs every test here that changes
+    nothing (A1-A4, B1, B3, B4 with -RelayTest, C1-C3 per CSV, D1 with
+    -SiteServer, D3, G1, G3) and writes ONE sanitized file to send back:
+      C:\Scripts\stage-reboot\Invoke-TestPlan.ps1
+      C:\Scripts\stage-reboot\Invoke-TestPlan.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv, C:\Scripts\stage-reboot\mdev_waves.csv -SiteServer <sccm server> -RelayTest
+    Default CSVs: msite_waves.csv and mdev_waves.csv next to it. Options:
+    -SkipUnitTests, -NoMail (no -Debug mail), -OutputDir. Takes 3-10 min.
+    Send back: <OutputDir>\TestPlan_<time>\testplan_results.txt. Exit 0 =
+    all passed, 3 = warnings, 1 = something FAILED. The tests that reboot,
+    install, write a file or need a password stay by hand (listed at the end).
   * What to send back: the debug mail (-Debug), or the file
     <OutputDir>\StagedReboot_..._debug_bundle.zip. Both are sanitized. Never
     send the LOCAL_ONLY_real_names folder.
@@ -26,7 +36,8 @@ A1. The right versions are in place
   EXPECT  $ScriptVersion = '2.15.2'  and  version 1.7.0
   IF NOT  Copy these from the repository to C:\Scripts\stage-reboot:
           Staged-Reboot.ps1, Update-ExpectedBuilds.ps1,
-          Install-StagedRebootTask.ps1, readme.txt, todo.txt, test-plan.txt,
+          Install-StagedRebootTask.ps1, Invoke-TestPlan.ps1, readme.txt, todo.txt,
+          test-plan.txt,
           Staged-Reboot.settings.example.psd1 and the tests folder.
 
 A2. The local settings file
