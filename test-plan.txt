@@ -433,6 +433,12 @@ RESULTS (fill in)
                                                        BEHIND servers "Install
                                                        skipped (SCCM client
                                                        patches it)".
+  D3     2026-12-08  admin host   2.16.0 dry run       PRE: exactly the 2 BEHIND
+                                                       servers "would install"
+                                                       (2019 KB5131085, 2022
+                                                       KB5131090, .cab from the
+                                                       SCCM package). Leak check
+                                                       CLEAN. Next: D4 on one.
   D4
   E3
   E4
