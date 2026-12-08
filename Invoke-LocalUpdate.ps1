@@ -1,11 +1,11 @@
 #Requires -Version 5.1
-# Invoke-LocalUpdate.ps1 - version 1.0.0
+# Invoke-LocalUpdate.ps1 - version 1.1.0
 <#
 .SYNOPSIS
     Patches THIS server the way Staged-Reboot.ps1 does, run locally by a
     scheduled task: for servers that are not in the domain (the admin host
     cannot manage them). Update files come from the SCCM distribution point
-    over HTTP.
+    over HTTP, or from a folder (local or share) that holds them.
 
 .DESCRIPTION
     Each run (as SYSTEM, from the scheduled task):
@@ -19,9 +19,12 @@
          install only when the build is BEHIND, no update waits for a
          reboot, and SCCM does not patch it (no client, SCCM error, or SCCM
          lists no missing update).
-      4. Install: downloads the update files from the distribution point
-         (http://<dp>/SMS_DP_SMSPKG$/<content id>/...), checks free space,
-         runs DISM /Add-Package /NoRestart, deletes the downloaded files.
+      4. Install: gets the update files - downloads them from the
+         distribution point (http://<dp>/SMS_DP_SMSPKG$/<content id>/...),
+         or takes them from a folder (-DistributionPoint C:\Updates or a
+         share) -, checks free space, runs DISM /Add-Package /NoRestart,
+         deletes the downloaded/copied files (never the files in your
+         folder).
       5. Reboots when the install worked or a reboot is pending (not while
          SCCM is installing), with a warning to logged-on users
          (-ShutdownGraceSeconds). Never twice within 12 hours: a reboot
@@ -43,9 +46,16 @@
     columns os, build, kb, files (Update-ExpectedBuilds.ps1 1.7.0+).
 
 .PARAMETER DistributionPoint
-    The SCCM distribution point, e.g. http://sccm-dp.corp.example (port
-    allowed). The DP must allow anonymous client connections: a server
-    outside the domain cannot log on to it.
+    Where the update files are (alias -UpdateFolder):
+      * the SCCM distribution point, e.g. http://sccm-dp.corp.example
+        (port allowed). The DP must allow anonymous client connections: a
+        server outside the domain cannot log on to it.
+      * or a folder with the files, e.g. C:\Updates or \\fileserver\updates
+        (a path to the .cab/.msu itself means its folder). The file name
+        must be the one in the "files" column of expected_builds.csv; it
+        may also be in a <content id> subfolder. A local folder is used as
+        it is; files on a share are copied first. A share must be readable
+        by the computer account (SYSTEM) for the scheduled task.
 
 .PARAMETER Live
     Make changes (install, reboot). Without it: dry run.
@@ -87,7 +97,7 @@
 [CmdletBinding()]
 param(
     [string]$BuildsPath,
-    [string]$DistributionPoint,
+    [Alias('UpdateFolder')][string]$DistributionPoint,
     [switch]$Live,
     [switch]$NoReboot,
     [switch]$AfterBoot,
@@ -106,7 +116,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 $Stamp   = Get-Date -Format 'yyyy-MM-dd_HHmmss'
 $EventSource = 'StagedReboot-Local'
 $RebootGuardHours = 12
@@ -278,6 +288,30 @@ function ConvertTo-DpUrls {
     return @("$Base/SMS_DP_SMSPKG`$/$Id/sccm?/$File", "$Base/SMS_DP_SMSPKG`$/$Id/$File")
 }
 
+# -DistributionPoint value -> Kind (Http | Folder) and Base (URL or folder).
+# A path to a .cab/.msu means its folder. Pure function.
+function Get-UpdateSource {
+    param([string]$Value)
+    $V = "$Value".Trim()
+    if ($V -match '^https?://') { return [PSCustomObject]@{ Kind = 'Http'; Base = $V.TrimEnd('/') } }
+    if ($V -match '^[A-Za-z]:[\\/]|^\\\\|^\.{1,2}[\\/]') {
+        $F = if ($V -match '\.(cab|msu)$') { [System.IO.Path]::GetDirectoryName($V) } else { $V.TrimEnd('\', '/') }
+        return [PSCustomObject]@{ Kind = 'Folder'; Base = $F }
+    }
+    return [PSCustomObject]@{ Kind = 'Http'; Base = "http://$($V.TrimEnd('/'))" }
+}
+
+# Path in the "files" column -> where the file may be in a folder: directly
+# in it, or in its <content id> subfolder. Pure function.
+function ConvertTo-FolderPaths {
+    param([string]$Path, [string]$Folder)
+    $Parts = @("$Path" -split '[\\/]' | Where-Object { $_ })
+    if ($Parts.Count -eq 0) { return @() }
+    $Out = @(Join-Path $Folder $Parts[-1])
+    if ($Parts.Count -ge 2) { $Out += (Join-Path (Join-Path $Folder $Parts[-2]) $Parts[-1]) }
+    return $Out
+}
+
 # What to do after the install decision. Pure function.
 #   Step: Install | Reboot | None ; Why: text for the log
 function Get-NextStep {
@@ -388,6 +422,14 @@ function Complete-Run {
 # ------------------------------------------------------------------------------
 # Scheduled tasks
 # ------------------------------------------------------------------------------
+# Relative paths -> full paths (a scheduled task starts in System32)
+foreach ($N in 'BuildsPath', 'DistributionPoint') {
+    $V = Get-Variable -Name $N -ValueOnly
+    if ($V -and $V -notmatch '^https?://' -and $V -match '^\.{1,2}[\\/]|^[^\\/:]+[\\/]|^[^\\/:]+\.(csv|cab|msu)$' -and (Test-Path -LiteralPath $V)) {
+        Set-Variable -Name $N -Value (Resolve-Path -LiteralPath $V).ProviderPath
+    }
+}
+
 if ($RegisterTask -or $UnregisterTask) {
     $CheckName = "$TaskName - check after boot"
     if ($UnregisterTask) {
@@ -541,15 +583,24 @@ try {
     # --- Install ---
     $Names = @(Select-DismPackages -Files $Exp.Files -Kb $Exp.Kb)
     if ($Names.Count -eq 0) { Complete-Run 'ATTENTION' 'no .msu or .cab file among the update files' 3 }
-    # DISM finds checkpoint .msu files in the same folder: download every file of the KB
+    $Src = Get-UpdateSource $DistributionPoint
+    $SrcName = if ($Src.Kind -eq 'Http') { 'on the distribution point' } else { "in the folder $($Src.Base)" }
+    $IsShare = $Src.Kind -eq 'Folder' -and $Src.Base -match '^\\\\'
+    # DISM finds checkpoint .msu files in the same folder: get every file of the KB
     $Downloads = @(foreach ($F in $Exp.Files) {
         $Leaf = [System.IO.Path]::GetFileName($F)
         if ($Leaf -notmatch '\.(msu|cab)$') { continue }
-        [PSCustomObject]@{ Name = $Leaf; Urls = @(ConvertTo-DpUrls -Path $F -DpBase $DistributionPoint); Url = ''; Size = [int64]0 }
+        $Where = if ($Src.Kind -eq 'Http') { @(ConvertTo-DpUrls -Path $F -DpBase $Src.Base) } else { @(ConvertTo-FolderPaths -Path $F -Folder $Src.Base) }
+        [PSCustomObject]@{ Name = $Leaf; Candidates = $Where; Url = ''; Path = ''; Size = [int64]0 }
     })
     foreach ($D in $Downloads) {
         $Errors = @()
-        foreach ($U in $D.Urls) {
+        foreach ($U in $D.Candidates) {
+            if ($Src.Kind -eq 'Folder') {
+                if (Test-Path -LiteralPath $U -PathType Leaf) { $D.Path = $U; $D.Size = [int64](Get-Item -LiteralPath $U).Length; break }
+                $Errors += "not in $U"
+                continue
+            }
             try {
                 $Head = Invoke-WebRequest -Uri $U -Method Head -UseBasicParsing -TimeoutSec 60
                 $D.Url  = $U
@@ -557,34 +608,41 @@ try {
                 break
             } catch { $Errors += "$(Get-InnermostMessage $_.Exception)" }
         }
-        if (-not $D.Url) {
-            $Hint = if ("$Errors" -match '401|Unauthorized') { ' The distribution point wants a login: allow anonymous client connections on it.' } else { '' }
-            Complete-Run 'FAILED' "$($D.Name) not found on the distribution point ($($Errors -join ' | ')).$Hint" 1
+        if (-not $D.Url -and -not $D.Path) {
+            $Hint = if ("$Errors" -match '401|Unauthorized') { ' The distribution point wants a login: allow anonymous client connections on it.' }
+                    elseif ($Src.Kind -eq 'Folder' -and -not (Test-Path -LiteralPath $Src.Base)) { " The folder $($Src.Base) is not readable$(if ($IsShare) { ' (the scheduled task reads shares as the computer account)' })." }
+                    else { '' }
+            Complete-Run 'FAILED' "$($D.Name) not found $SrcName ($($Errors -join ' | ')).$Hint" 1
         }
-        Write-Log "Found $($D.Name) on the distribution point ($([math]::Round($D.Size / 1MB)) MB): $($D.Url)" 'DEBUG'
+        Write-Log "Found $($D.Name) $SrcName ($([math]::Round($D.Size / 1MB)) MB): $(if ($D.Url) { $D.Url } else { $D.Path })" 'DEBUG'
     }
     $Total = [int64]($Downloads | Measure-Object -Property Size -Sum).Sum
     $Free  = [int64](Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='C:'").FreeSpace
     $Need  = 3 * $Total + 2GB
     if ($Free -lt $Need) { Complete-Run 'FAILED' "not enough free space on C: ($([math]::Round($Free / 1GB, 1)) GB free, needs $([math]::Round($Need / 1GB, 1)) GB)" 1 }
     $What = "$($Exp.Kb) ($($Names -join ', ')), build $($Os.Version) -> $($script:ExpectedText), $([math]::Round($Total / 1MB)) MB"
-    if (-not $Live) { Complete-Run 'OK' "DRY RUN: would download and install $what, then reboot$(if ($NoReboot) { ' (no: -NoReboot)' }) - all files found on the distribution point" 0 }
+    if (-not $Live) { Complete-Run 'OK' "DRY RUN: would $(if ($Src.Kind -eq 'Http') { 'download and ' } elseif ($IsShare) { 'copy and ' })install $What, then reboot$(if ($NoReboot) { ' (no: -NoReboot)' }) - all files found $SrcName" 0 }
 
     $Dir = Join-Path $WorkDir "install\$($Exp.Kb)"
     $null = New-Item -ItemType Directory -Path $Dir -Force
+    # A local folder is used as it is; downloads and share copies go to $Dir
+    $PkgDir = if ($Src.Kind -eq 'Folder' -and -not $IsShare) { Split-Path -Path $Downloads[0].Path -Parent } else { $Dir }
     foreach ($D in $Downloads) {
+        if ($PkgDir -ne $Dir) { continue }
         $Target = Join-Path $Dir $D.Name
         if ((Test-Path -LiteralPath $Target) -and $D.Size -gt 0 -and (Get-Item -LiteralPath $Target).Length -eq $D.Size) { continue }
-        Write-Log "Downloading $($D.Name) ..."
+        Write-Log "$(if ($D.Url) { 'Downloading' } else { 'Copying' }) $($D.Name) ..."
         $Sw = [Diagnostics.Stopwatch]::StartNew()
-        try { Invoke-WebRequest -Uri $D.Url -OutFile $Target -UseBasicParsing -TimeoutSec 3600 }
-        catch { Complete-Run 'FAILED' "download of $($D.Name) failed: $(Get-InnermostMessage $_.Exception)" 1 }
+        try {
+            if ($D.Url) { Invoke-WebRequest -Uri $D.Url -OutFile $Target -UseBasicParsing -TimeoutSec 3600 }
+            else { Copy-Item -LiteralPath $D.Path -Destination $Target -Force }
+        } catch { Complete-Run 'FAILED' "getting $($D.Name) failed: $(Get-InnermostMessage $_.Exception)" 1 }
         $Got = (Get-Item -LiteralPath $Target).Length
-        if ($D.Size -gt 0 -and $Got -ne $D.Size) { Complete-Run 'FAILED' "download of $($D.Name) incomplete ($Got of $($D.Size) bytes)" 1 }
+        if ($D.Size -gt 0 -and $Got -ne $D.Size) { Complete-Run 'FAILED' "$($D.Name) incomplete ($Got of $($D.Size) bytes)" 1 }
         Write-Log "  $([math]::Round($Got / 1MB)) MB in $([int]$Sw.Elapsed.TotalSeconds) s"
     }
-    Write-Log "Installing $What (DISM, no restart) ..."
-    $DismArgs = @('/Online', '/Add-Package') + @($Names | ForEach-Object { "/PackagePath:`"$(Join-Path $Dir $_)`"" }) + @('/Quiet', '/NoRestart', "/LogPath:`"$(Join-Path $Dir 'dism_full.log')`"")
+    Write-Log "Installing $What (DISM, no restart) from $(if ($PkgDir -eq $Dir) { 'the downloaded copy' } else { $PkgDir }) ..."
+    $DismArgs = @('/Online', '/Add-Package') + @($Names | ForEach-Object { "/PackagePath:`"$(Join-Path $PkgDir $_)`"" }) + @('/Quiet', '/NoRestart', "/LogPath:`"$(Join-Path $Dir 'dism_full.log')`"")
     $P = Start-Process -FilePath "$env:SystemRoot\System32\dism.exe" -ArgumentList $DismArgs -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $Dir 'dism.txt')
     $null = $P.Handle   # keeps the exit code readable after the process ended
     if (-not $P.WaitForExit($InstallTimeoutMinutes * 60000)) { Complete-Run 'FAILED' "DISM still running after $InstallTimeoutMinutes min (left running; see $Dir\dism.txt)" 1 }

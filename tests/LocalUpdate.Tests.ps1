@@ -13,7 +13,7 @@ foreach ($V in 'SccmEvalStates', 'SccmBusyStates') {
     Assert-That ((Get-AssignmentText $V) -eq (Get-AssignmentText $V -Path $Local)) "`$$V identical"
 }
 
-. ([scriptblock]::Create((Get-FunctionText 'Format-Time', 'ConvertTo-DpUrls', 'Protect-Text', 'Get-HostAlias', 'Get-NextStep', 'Add-Mask' -Path $Local)))
+. ([scriptblock]::Create((Get-FunctionText 'Format-Time', 'ConvertTo-DpUrls', 'Protect-Text', 'Get-HostAlias', 'Get-NextStep', 'Add-Mask', 'Get-UpdateSource', 'ConvertTo-FolderPaths' -Path $Local)))
 
 Write-Host '=== Local update: distribution point URLs'
 $U = @(ConvertTo-DpUrls -Path '\\pkgsrv.corp.example\Updates\0f1e2d3c-aaaa-bbbb-cccc-123456789abc\windows10.0-kb5099999-x64.cab' -DpBase 'http://dp01.corp.example/')
@@ -21,6 +21,14 @@ Assert-That ($U.Count -eq 2 -and $U[0] -eq 'http://dp01.corp.example/SMS_DP_SMSP
 Assert-That ($U[1] -eq 'http://dp01.corp.example/SMS_DP_SMSPKG$/0f1e2d3c-aaaa-bbbb-cccc-123456789abc/windows10.0-kb5099999-x64.cab') 'plain folder form second'
 Assert-That ((@(ConvertTo-DpUrls -Path 'x\y\a.cab' -DpBase 'dp01:8080'))[1] -eq 'http://dp01:8080/SMS_DP_SMSPKG$/y/a.cab') 'no scheme given: http'
 Assert-That (@(ConvertTo-DpUrls -Path 'a.cab' -DpBase 'http://dp').Count -eq 0) 'path without folder: no URL'
+
+Write-Host '=== Local update: update source (DP or folder)'
+$S = Get-UpdateSource 'C:\Scripts\staged-reboot\Windows10.0-KB5131085-x64.cab'
+Assert-That ($S.Kind -eq 'Folder' -and $S.Base -eq 'C:\Scripts\staged-reboot') 'path to the .cab = its folder' "$($S.Kind) $($S.Base)"
+Assert-That ((Get-UpdateSource '\\files01\updates\').Kind -eq 'Folder' -and (Get-UpdateSource '\\files01\updates\').Base -eq '\\files01\updates') 'share = folder'
+Assert-That ((Get-UpdateSource 'http://dp01:8080/').Base -eq 'http://dp01:8080' -and (Get-UpdateSource 'dp01').Base -eq 'http://dp01') 'URL or host name = distribution point'
+$P = @(ConvertTo-FolderPaths -Path '\\pkgsrv\Updates\0f1e-guid\windows10.0-kb5099999-x64.cab' -Folder 'C:\Updates')
+Assert-That ($P.Count -eq 2 -and $P[0] -eq 'C:\Updates\windows10.0-kb5099999-x64.cab' -and $P[1] -eq 'C:\Updates\0f1e-guid\windows10.0-kb5099999-x64.cab') 'folder: file directly, then in its content id folder' ($P -join ' ; ')
 
 Write-Host '=== Local update: masking'
 $MaskPairs = New-Object System.Collections.Generic.List[object]
@@ -129,6 +137,26 @@ Write-Host '=== Local update: DP wants a login'
 $Locked = New-BuildsFile 'locked.csv' ([int]$Cv.UBR + 100) -Id 'locked-guid'
 $R = Invoke-Local 'locked' "-BuildsPath '$Locked' -DistributionPoint '$Dp'"
 Assert-That ($R.Code -eq 1 -and $R.Out -match 'allow anonymous') 'FAILED with the anonymous-access hint' "exit $($R.Code)"
+
+Write-Host '=== Local update: files from a local folder (path to the .cab given)'
+$Folder = Join-Path $Work 'updates'
+$null = New-Item -ItemType Directory -Path $Folder -Force
+[IO.File]::WriteAllBytes((Join-Path $Folder 'Windows10.0-KB5099999-x64.cab'), [byte[]](1..100))
+$R = Invoke-Local 'folder' "-BuildsPath '$Behind' -DistributionPoint '$(Join-Path $Folder 'Windows10.0-KB5099999-x64.cab')'"
+Assert-That ($R.Code -eq 0 -and $R.Out -match 'DRY RUN: would install KB5099999' -and $R.Out -match 'found in the folder') 'found in the folder, installed from there (no copy)' "exit $($R.Code)"
+
+Write-Host '=== Local update: file in the content id subfolder, relative paths'
+$Sub = Join-Path $Work 'updates2'
+$null = New-Item -ItemType Directory -Path (Join-Path $Sub $Guid) -Force
+[IO.File]::WriteAllBytes((Join-Path $Sub "$Guid\windows10.0-kb5099999-x64.cab"), [byte[]](1..100))
+Copy-Item -LiteralPath $Behind -Destination (Join-Path $Work 'rel.csv')
+$Dir = Join-Path $Work 'relative'
+$Out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Set-Location '$Work'; & '$Local' -WorkDir '$Dir' -BuildsPath .\rel.csv -UpdateFolder .\updates2; exit `$LASTEXITCODE" 2>&1 | Out-String
+Assert-That ($LASTEXITCODE -eq 0 -and $Out -match 'would install KB5099999') 'found in <folder>\<content id>; .\ paths and -UpdateFolder work' "exit $LASTEXITCODE"
+
+Write-Host '=== Local update: file not in the folder'
+$R = Invoke-Local 'folder-missing' "-BuildsPath '$Missing' -DistributionPoint '$Folder'"
+Assert-That ($R.Code -eq 1 -and $R.Out -match 'not found in the folder') 'FAILED, names the folder' "exit $($R.Code)"
 
 Write-Host '=== Local update: build OK'
 $Same = New-BuildsFile 'same.csv' ([int]$Cv.UBR)

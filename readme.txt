@@ -533,9 +533,10 @@ does for one server:
   * decides like -InstallOnly (the same function): install only when the
     build is BEHIND, no update waits for a reboot and SCCM does not patch
     it (no client, SCCM error, or SCCM lists no missing update)
-  * downloads the update files from the SCCM distribution point over HTTP
-    (http://<dp>/SMS_DP_SMSPKG$/<content id>/...), installs with DISM,
-    deletes the downloaded files
+  * gets the update files from the SCCM distribution point over HTTP
+    (http://<dp>/SMS_DP_SMSPKG$/<content id>/...) or from a folder (see
+    "Update files from a folder"), installs with DISM, deletes the
+    downloaded/copied files
   * reboots when the install worked or a reboot is pending - not while
     SCCM is installing, never twice within 12 h (a reboot that does not
     clear the pending flag is reported, not repeated), users get a 60 s
@@ -559,6 +560,17 @@ Needs on each server
       Copy-Item C:\Scripts\stage-reboot\expected_builds.csv \\<sccm server>\C$\inetpub\wwwroot\staged-reboot\
     URL: http://<sccm server>/staged-reboot/expected_builds.csv. Copy it
     again after each Update-ExpectedBuilds.ps1 run (monthly).
+
+Update files from a folder (no distribution point needed)
+  Give a folder instead of the DP: -DistributionPoint C:\Updates (alias
+  -UpdateFolder), a share (\\fileserver\updates), or the path of the .cab
+  itself (= its folder). The file name must be the one in the "files"
+  column of expected_builds.csv (e.g. Windows10.0-KB5131085-x64.cab); it
+  may also sit in a <content id> subfolder. A local folder is used as it
+  is (your file stays); a share is copied first. For the scheduled task
+  (SYSTEM) a share must be readable by the computer account - on a
+  server outside the domain a local folder is simpler:
+       C:\Scripts\stage-reboot-local\Invoke-LocalUpdate.ps1 -BuildsPath C:\Scripts\stage-reboot-local\expected_builds.csv -UpdateFolder C:\Updates
 
 Set up (on each server, elevated PowerShell 5.1)
   1. Copy Invoke-LocalUpdate.ps1 to C:\Scripts\stage-reboot-local\.
@@ -1082,6 +1094,9 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  Invoke-LocalUpdate.ps1 1.1.0: update files also from a folder
+         (-DistributionPoint / -UpdateFolder C:\Updates, a share, or the
+         .cab path). Relative paths are made full (for the task).
   Invoke-LocalUpdate.ps1 1.0.0 (new): servers outside the domain patch
          themselves from a scheduled task - same build check and install
          decision as -InstallOnly, files from the SCCM distribution point

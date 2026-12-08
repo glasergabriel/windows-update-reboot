@@ -82,7 +82,7 @@ A2. The local settings file
 A3. The tests pass on this host (no server is touched)
   DO      powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\stage-reboot\tests\Invoke-Tests.ps1
           $LASTEXITCODE
-  EXPECT  "153 passed, 0 failed" and exit code 0 (takes 3-4 min).
+  EXPECT  "160 passed, 0 failed" and exit code 0 (takes 3-4 min).
   IF NOT  Send me the FAIL lines.
 
 A4. Failover Clustering module (only hosts that run SQL_AG waves)
@@ -394,6 +394,10 @@ H2. Dry run on that server (changes nothing)
             column).
           "allow anonymous client connections": DP setting (H, readme 6c).
           "no line for build": the file has no row for this Windows version.
+  OR      Without the DP, from a folder with the .cab (same check):
+          C:\Scripts\stage-reboot-local\Invoke-LocalUpdate.ps1 -BuildsPath C:\Scripts\stage-reboot-local\expected_builds.csv -UpdateFolder C:\Updates
+          EXPECT "DRY RUN: would install KB... - all files found in the
+          folder C:\Updates".
 
 H3. First live run on ONE non-critical server
   DO      C:\Scripts\stage-reboot-local\Invoke-LocalUpdate.ps1 -RegisterTask -BuildsPath http://<sccm server>/staged-reboot/expected_builds.csv -DistributionPoint http://<sccm server>
