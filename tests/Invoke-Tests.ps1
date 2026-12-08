@@ -4,16 +4,19 @@
 .DESCRIPTION
     Unit.Tests.ps1 - single functions with fake data (seconds).
     Run.Tests.ps1  - complete runs of a stubbed copy of the script (a few minutes).
+    LocalUpdate.Tests.ps1 - Invoke-LocalUpdate.ps1: functions + dry runs
+                     against a fake distribution point on 127.0.0.1.
     Nothing touches a real server. Windows PowerShell 5.1, no Pester.
 .EXAMPLE
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-Tests.ps1
 .EXAMPLE
     .\tests\Invoke-Tests.ps1 -Only Unit
 #>
-param([ValidateSet('All', 'Unit', 'Run')][string]$Only = 'All')
+param([ValidateSet('All', 'Unit', 'Run', 'Local')][string]$Only = 'All')
 $global:TestResults = [PSCustomObject]@{ Passed = 0; Failed = 0; Failures = (New-Object System.Collections.Generic.List[string]) }
 $Sw = [System.Diagnostics.Stopwatch]::StartNew()
 if ($Only -in 'All', 'Unit') { Write-Host "`n##### Unit tests" -ForegroundColor Cyan; & "$PSScriptRoot\Unit.Tests.ps1" }
+if ($Only -in 'All', 'Local') { Write-Host "`n##### Invoke-LocalUpdate tests" -ForegroundColor Cyan; & "$PSScriptRoot\LocalUpdate.Tests.ps1" }
 if ($Only -in 'All', 'Run')  { Write-Host "`n##### Full-run tests" -ForegroundColor Cyan; & "$PSScriptRoot\Run.Tests.ps1" }
 Write-Host ''
 Write-Host ("{0} passed, {1} failed in {2:mm\:ss}" -f $global:TestResults.Passed, $global:TestResults.Failed, $Sw.Elapsed) -ForegroundColor $(if ($global:TestResults.Failed) { 'Red' } else { 'Green' })

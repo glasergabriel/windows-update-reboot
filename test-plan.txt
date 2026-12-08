@@ -82,7 +82,7 @@ A2. The local settings file
 A3. The tests pass on this host (no server is touched)
   DO      powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\stage-reboot\tests\Invoke-Tests.ps1
           $LASTEXITCODE
-  EXPECT  "113 passed, 0 failed" and exit code 0 (takes 1-2 min).
+  EXPECT  "153 passed, 0 failed" and exit code 0 (takes 3-4 min).
   IF NOT  Send me the FAIL lines.
 
 A4. Failover Clustering module (only hosts that run SQL_AG waves)
@@ -367,6 +367,48 @@ G4. Only after G3 is clean: a LIVE task
 
 
 ------------------------------------------------------------------------------
+H. SERVERS NOT IN THE DOMAIN (Invoke-LocalUpdate.ps1, readme section 6c)
+------------------------------------------------------------------------------
+H1. The expected builds file where the servers can read it
+  DO      (admin host, after Update-ExpectedBuilds.ps1; ask the SCCM owner)
+          New-Item -ItemType Directory \\<sccm server>\C$\inetpub\wwwroot\staged-reboot -Force
+          Copy-Item C:\Scripts\stage-reboot\expected_builds.csv \\<sccm server>\C$\inetpub\wwwroot\staged-reboot\
+          On ONE workgroup server:
+          Invoke-WebRequest http://<sccm server>/staged-reboot/expected_builds.csv -UseBasicParsing | Select-Object StatusCode
+  EXPECT  StatusCode 200.
+  IF NOT  404 = wrong folder, or IIS does not serve .csv; 401 = the site
+          wants a login (allow anonymous for that folder).
+
+H2. Dry run on that server (changes nothing)
+  DO      Copy Invoke-LocalUpdate.ps1 to C:\Scripts\stage-reboot-local\, then
+          (elevated):
+          C:\Scripts\stage-reboot-local\Invoke-LocalUpdate.ps1 -BuildsPath http://<sccm server>/staged-reboot/expected_builds.csv -DistributionPoint http://<sccm server>
+  EXPECT  "Expected: ... -> 10.0.x.y", "SCCM: ..." and "Decision: ...".
+          Build behind: "DRY RUN: would download and install KB... - all
+          files found on the distribution point". Build OK: "RESULT: OK".
+  IF NOT  "not found on the distribution point (... 404 ...)": the DP
+            URL layout differs - send me the log (C:\ProgramData\
+            StagedReboot-Local\logs) and, from the admin host, the result
+            of opening http://<dp>/SMS_DP_SMSPKG$/<content id> in a browser
+            (content id = folder name in the expected_builds.csv files
+            column).
+          "allow anonymous client connections": DP setting (H, readme 6c).
+          "no line for build": the file has no row for this Windows version.
+
+H3. First live run on ONE non-critical server
+  DO      C:\Scripts\stage-reboot-local\Invoke-LocalUpdate.ps1 -RegisterTask -BuildsPath http://<sccm server>/staged-reboot/expected_builds.csv -DistributionPoint http://<sccm server>
+          Start-ScheduledTask -TaskName 'Staged-Reboot local update'
+          (it reboots the server when it installs or a reboot is pending)
+  EXPECT  Log: "Downloading ...", "DISM: Installed (reboot pending)",
+          "rebooting in 60 s". About 15 min after the start, the "check
+          after boot" log: "After the reboot: ... build A -> B" and
+          RESULT: OK. Event log Application, source StagedReboot-Local,
+          ID 1000.
+  IF NOT  "DISM: Install FAILED (0x800F0823 ...)": a newer servicing
+          stack update is needed first. Other DISM errors:
+          C:\ProgramData\StagedReboot-Local\install\<KB>\dism.txt.
+
+
 RESULTS (fill in)
 ------------------------------------------------------------------------------
   Test   Date        Admin host   Result / exit code   Notes

@@ -14,6 +14,7 @@ CONTENTS
   6.  How to run it
   6a. Running as a gMSA (scheduled task, no stored password)
   6b. Installing the update where SCCM does not (-InstallOnly)
+  6c. Servers not in the domain (Invoke-LocalUpdate.ps1)
   7.  What happens in each wave type
   7a. Build check - is the latest update installed?
   7b. App check after the reboot
@@ -83,11 +84,17 @@ reboots every server in the CSV.
                              Run them after every change; exit code 0 =
                              all passed. Unit.Tests.ps1 tests single
                              functions, Run.Tests.ps1 runs the whole script
-                             against fake servers (Stubs.ps1).
+                             against fake servers (Stubs.ps1),
+                             LocalUpdate.Tests.ps1 tests
+                             Invoke-LocalUpdate.ps1 (fake DP on 127.0.0.1).
   test-plan.txt              What to test on the real servers, in order,
                              with example commands.
   Invoke-TestPlan.ps1        Runs every test of test-plan.txt that changes
                              nothing, writes one sanitized result file.
+  Invoke-LocalUpdate.ps1     For servers NOT in the domain: runs on the
+                             server itself (scheduled task), installs the
+                             update from the SCCM distribution point over
+                             HTTP and reboots. Section 6c.
   Update-FromGitHub.ps1      Downloads all files from GitHub into this
                              folder; keeps your CSVs, settings and *.cred,
                              old copies to _backup\<time>\ (-WhatIf first).
@@ -512,6 +519,69 @@ Results (report column Action)
 Needs (on top of section 3): read access from the admin host to the SCCM
 package source share; on the servers, admin rights (C$) and WMI (DCOM,
 TCP 135 + dynamic ports) or WinRM (TCP 5985) to start DISM.
+
+------------------------------------------------------------------------------
+6c. SERVERS NOT IN THE DOMAIN (Invoke-LocalUpdate.ps1)
+------------------------------------------------------------------------------
+The admin host cannot manage servers outside the domain (no admin rights,
+no Remote Registry, no WinRM). Invoke-LocalUpdate.ps1 runs ON such a
+server, from a scheduled task as SYSTEM, and does what Staged-Reboot.ps1
+does for one server:
+  * reads the build, the pending reboot and the SCCM client state (if any)
+  * compares the build with expected_builds.csv (the same file, written by
+    Update-ExpectedBuilds.ps1 on the admin host)
+  * decides like -InstallOnly (the same function): install only when the
+    build is BEHIND, no update waits for a reboot and SCCM does not patch
+    it (no client, SCCM error, or SCCM lists no missing update)
+  * downloads the update files from the SCCM distribution point over HTTP
+    (http://<dp>/SMS_DP_SMSPKG$/<content id>/...), installs with DISM,
+    deletes the downloaded files
+  * reboots when the install worked or a reboot is pending - not while
+    SCCM is installing, never twice within 12 h (a reboot that does not
+    clear the pending flag is reported, not repeated), users get a 60 s
+    warning (-ShutdownGraceSeconds)
+  * 10 min after the next start, a second task reports the result of the
+    reboot: build before -> after, reboot still pending or not
+No waves, no SQL failover, no F5 drain: one server alone. Do not use it on
+SQL AG nodes or F5 pool members.
+
+Needs on each server
+  * Windows PowerShell 5.1, admin rights for the setup
+  * HTTP to the distribution point; the DP must allow anonymous client
+    connections (DP properties, "Allow clients to connect anonymously"):
+    a server outside the domain cannot log on to it. A DP that wants a
+    login gives "... allow anonymous client connections on it".
+  * the expected builds file, readable from the server: an http URL, a
+    share it can read, or a local copy. The servers reach only the SCCM
+    HTTP server, so the simplest place is a folder on that server's web
+    site, e.g. (ask the SCCM owner first - it adds a file there):
+      New-Item -ItemType Directory \\<sccm server>\C$\inetpub\wwwroot\staged-reboot -Force
+      Copy-Item C:\Scripts\stage-reboot\expected_builds.csv \\<sccm server>\C$\inetpub\wwwroot\staged-reboot\
+    URL: http://<sccm server>/staged-reboot/expected_builds.csv. Copy it
+    again after each Update-ExpectedBuilds.ps1 run (monthly).
+
+Set up (on each server, elevated PowerShell 5.1)
+  1. Copy Invoke-LocalUpdate.ps1 to C:\Scripts\stage-reboot-local\.
+  2. Dry run (changes nothing; checks every download with HTTP HEAD):
+       C:\Scripts\stage-reboot-local\Invoke-LocalUpdate.ps1 -BuildsPath http://<sccm server>/staged-reboot/expected_builds.csv -DistributionPoint http://<sccm server>
+  3. Register the tasks (weekly run + check after boot), as SYSTEM:
+       C:\Scripts\stage-reboot-local\Invoke-LocalUpdate.ps1 -RegisterTask -BuildsPath http://<sccm server>/staged-reboot/expected_builds.csv -DistributionPoint http://<sccm server> -TaskDay Sunday -TaskTime 03:00
+     Optional: -NoReboot (install only), -MailSmtpServer/-MailTo/-MailFrom
+     (if the server reaches a mail relay). A run missed because the server
+     was off is not made up later. Different servers can use different
+     days and times: that is the "wave" for these servers.
+     Remove: -UnregisterTask.
+
+Results (on the server)
+  C:\ProgramData\StagedReboot-Local\logs\<time>_<mode>.log
+        - no server names or IP addresses: the server is HOST-xxxxxx (the
+          same alias every run), the DP is DP
+  C:\ProgramData\StagedReboot-Local\history.csv - one line per run
+  Application event log, source StagedReboot-Local:
+        1000 OK, 2000 attention, 3000 failed
+  C:\ProgramData\StagedReboot-Local\LOCAL_ONLY_real_names.txt - the real
+        names behind the aliases (do not send it)
+  Exit code 0 = OK (or rebooting), 3 = attention, 1 = failed.
 
 
 ------------------------------------------------------------------------------
@@ -1012,6 +1082,10 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  Invoke-LocalUpdate.ps1 1.0.0 (new): servers outside the domain patch
+         themselves from a scheduled task - same build check and install
+         decision as -InstallOnly, files from the SCCM distribution point
+         over HTTP, reboot, report after the boot. Section 6c.
   2.16.0 -InstallOnly also installs on servers that are BEHIND while SCCM
          lists no missing update ("SCCM: no missing updates"): the update
          is not deployed to them, so SCCM never installs it. Servers for

@@ -202,7 +202,7 @@ Write-Part 'A. ADMIN HOST'
 # Needed to run (FAIL when missing) and only for docs / later steps (WARN)
 $Missing = @('Staged-Reboot.ps1', 'Update-ExpectedBuilds.ps1', 'tests\Invoke-Tests.ps1', 'tests\Run.Tests.ps1', 'tests\Unit.Tests.ps1', 'tests\Stubs.ps1', 'tests\TestKit.ps1' |
              Where-Object { -not (Test-Path -LiteralPath (Join-Path $Here $_)) })
-$MissingDocs = @('Install-StagedRebootTask.ps1', 'Update-FromGitHub.ps1', 'readme.txt', 'todo.txt', 'test-plan.txt', 'Staged-Reboot.settings.example.psd1' |
+$MissingDocs = @('Install-StagedRebootTask.ps1', 'Update-FromGitHub.ps1', 'Invoke-LocalUpdate.ps1', 'readme.txt', 'todo.txt', 'test-plan.txt', 'Staged-Reboot.settings.example.psd1' |
              Where-Object { -not (Test-Path -LiteralPath (Join-Path $Here $_)) })
 $Src  = if (Test-Path -LiteralPath $MainScript) { [System.IO.File]::ReadAllText($MainScript) } else { '' }
 $VHead = [regex]::Match($Src, '^# Staged-Reboot\.ps1 - version (\S+)').Groups[1].Value
