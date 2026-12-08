@@ -13,7 +13,7 @@ How to use it
       0 = SUCCESS, 1 = stopped before any change, 2 = fatal error,
       3 = ATTENTION REQUIRED (the summary says why).
   * ALL AT ONCE: Invoke-TestPlan.ps1 runs every test here that changes
-    nothing (A1-A4, B1, B2 with -SqlCredential, B3, B4 with -RelayTest, C1-C3 per CSV, D1 with
+    nothing (A1-A4 - after A0 -, B1, B2 with -SqlCredential, B3, B4 with -RelayTest, C1-C3 per CSV, D1 with
     -SiteServer, D3, G1, G3) and writes ONE sanitized file to send back:
       C:\Scripts\stage-reboot\Invoke-TestPlan.ps1
       C:\Scripts\stage-reboot\Invoke-TestPlan.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv, C:\Scripts\stage-reboot\mdev_waves.csv -SiteServer <sccm server> -RelayTest
@@ -32,15 +32,27 @@ How to use it
 ------------------------------------------------------------------------------
 A. ADMIN HOST SETUP (once per admin host, about 15 min)
 ------------------------------------------------------------------------------
+A0. Get all files from GitHub (every time before testing)
+  DO      C:\Scripts\stage-reboot\Update-FromGitHub.ps1 -WhatIf     (shows what would change)
+          C:\Scripts\stage-reboot\Update-FromGitHub.ps1
+          First time on a host (the script is not there yet):
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            New-Item -ItemType Directory C:\Scripts\stage-reboot -Force | Out-Null
+            Invoke-WebRequest https://raw.githubusercontent.com/glasergabriel/windows-update-reboot/main/Update-FromGitHub.ps1 -OutFile C:\Scripts\stage-reboot\Update-FromGitHub.ps1 -UseBasicParsing
+            Unblock-File C:\Scripts\stage-reboot\Update-FromGitHub.ps1
+            C:\Scripts\stage-reboot\Update-FromGitHub.ps1
+  EXPECT  The versions (new / was / same), "Replaced" and "Added" lists.
+          Your waves CSVs, expected_builds.csv, Staged-Reboot.settings.psd1,
+          *.cred and run folders are never touched; *.example.* files are
+          only added when missing. Old copies go to _backup\<time>\.
+  IF NOT  "Download failed" -> this host cannot reach github.com (proxy,
+          firewall): open https://github.com in a browser on it.
+
 A1. The right versions are in place
   DO      Select-String -Path C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Pattern '^\$ScriptVersion'
           Select-String -Path C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -Pattern '- version'
   EXPECT  $ScriptVersion = '2.15.2'  and  version 1.7.0
-  IF NOT  Copy these from the repository to C:\Scripts\stage-reboot:
-          Staged-Reboot.ps1, Update-ExpectedBuilds.ps1,
-          Install-StagedRebootTask.ps1, Invoke-TestPlan.ps1, readme.txt, todo.txt,
-          test-plan.txt,
-          Staged-Reboot.settings.example.psd1 and the tests folder.
+  IF NOT  Run A0 again.
 
 A2. The local settings file
   DO      Copy-Item C:\Scripts\stage-reboot\Staged-Reboot.settings.example.psd1 C:\Scripts\stage-reboot\Staged-Reboot.settings.psd1
@@ -378,6 +390,16 @@ RESULTS (fill in)
                                                        into Wave3A_SQL_AG, rerun.
                                                        1 server WinRM blocked
                                                        (not a blocker).
+  TP     2026-12-08  admin host   PRE_waves.csv (25)   Invoke-TestPlan 1.0.0: all 25
+                                                       reachable, SQL 1433 open on
+                                                       3 of 3, mail sent, leak
+                                                       check CLEAN, KDS key OK.
+                                                       SQL "Login failed" = run
+                                                       without -SqlCredential.
+                                                       2 servers BEHIND but SCCM
+                                                       "no missing updates". D1:
+                                                       RPC to site server failed.
+                                                       Files missing (copy all).
   D1
   D3
   D4

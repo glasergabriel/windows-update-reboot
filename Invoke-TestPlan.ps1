@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Invoke-TestPlan.ps1 - version 1.1.0
+# Invoke-TestPlan.ps1 - version 1.1.1
 <#
 .SYNOPSIS
     Runs every test of test-plan.txt that changes NOTHING on a server, in
@@ -91,7 +91,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$PlanVersion  = '1.1.0'
+$PlanVersion  = '1.1.1'
 $Here         = $PSScriptRoot
 $MainScript   = Join-Path $Here 'Staged-Reboot.ps1'
 $BuildsScript = Join-Path $Here 'Update-ExpectedBuilds.ps1'
@@ -199,8 +199,10 @@ Write-Host "Results (sanitized, safe to send): $ResultPath"
 # A. ADMIN HOST
 # ------------------------------------------------------------------------------
 Write-Part 'A. ADMIN HOST'
-$Missing = @('Staged-Reboot.ps1', 'Update-ExpectedBuilds.ps1', 'Install-StagedRebootTask.ps1', 'readme.txt', 'todo.txt', 'test-plan.txt',
-             'Staged-Reboot.settings.example.psd1', 'tests\Invoke-Tests.ps1', 'tests\Run.Tests.ps1', 'tests\Unit.Tests.ps1', 'tests\Stubs.ps1', 'tests\TestKit.ps1' |
+# Needed to run (FAIL when missing) and only for docs / later steps (WARN)
+$Missing = @('Staged-Reboot.ps1', 'Update-ExpectedBuilds.ps1', 'tests\Invoke-Tests.ps1', 'tests\Run.Tests.ps1', 'tests\Unit.Tests.ps1', 'tests\Stubs.ps1', 'tests\TestKit.ps1' |
+             Where-Object { -not (Test-Path -LiteralPath (Join-Path $Here $_)) })
+$MissingDocs = @('Install-StagedRebootTask.ps1', 'Update-FromGitHub.ps1', 'readme.txt', 'todo.txt', 'test-plan.txt', 'Staged-Reboot.settings.example.psd1' |
              Where-Object { -not (Test-Path -LiteralPath (Join-Path $Here $_)) })
 $Src  = if (Test-Path -LiteralPath $MainScript) { [System.IO.File]::ReadAllText($MainScript) } else { '' }
 $VHead = [regex]::Match($Src, '^# Staged-Reboot\.ps1 - version (\S+)').Groups[1].Value
@@ -214,6 +216,7 @@ elseif ($VHead -ne $VVar) { Add-Result 'A1' 'FAIL' "Staged-Reboot.ps1 header say
 elseif ($PM.Success -and ($PM.Groups[1].Value -ne $VVar -or $PM.Groups[2].Value -ne $VUeb)) {
     Add-Result 'A1' 'FAIL' "$VText, but test-plan.txt is for $($PM.Groups[1].Value) / $($PM.Groups[2].Value) - files from different versions, copy all again"
 } else { Add-Result 'A1' 'PASS' $VText }
+if ($MissingDocs.Count -gt 0) { Add-Result 'A1' 'WARN' "Not needed to run, but missing in $Here (G2 needs Install-StagedRebootTask.ps1) - get all files with Update-FromGitHub.ps1 (test-plan.txt A0)" $MissingDocs }
 
 $Settings = $null
 try {
@@ -237,7 +240,13 @@ else {
     $Fails = @([regex]::Matches($T.Text, '(?m)^\s*FAIL\s+(.+?)\s*$') | ForEach-Object { $_.Groups[1].Value })
     if (-not $M.Success) { Add-Result 'A3' 'FAIL' "Tests did not finish (exit $($T.Code)) - see LOCAL_ONLY_real_names\console_A3_tests.txt" }
     elseif ([int]$M.Groups[2].Value -gt 0 -or $T.Code -ne 0) { Add-Result 'A3' 'FAIL' "$($M.Groups[1].Value) passed, $($M.Groups[2].Value) failed" $Fails }
-    else { Add-Result 'A3' 'PASS' "$($M.Groups[1].Value) passed, 0 failed in $($M.Groups[3].Value)" }
+    else {
+        # Fewer tests than test-plan.txt expects: the tests folder is from an older version
+        $Want = [regex]::Match($Plan, '"(\d+) passed, 0 failed"')
+        if ($Want.Success -and [int]$M.Groups[1].Value -lt [int]$Want.Groups[1].Value) {
+            Add-Result 'A3' 'WARN' "$($M.Groups[1].Value) passed, 0 failed - but this version has $($Want.Groups[1].Value) tests: the tests folder is older, copy tests\ again"
+        } else { Add-Result 'A3' 'PASS' "$($M.Groups[1].Value) passed, 0 failed in $($M.Groups[3].Value)" }
+    }
 }
 
 $Fc = @(Get-Module -ListAvailable -Name FailoverClusters).Count -gt 0
@@ -383,6 +392,9 @@ foreach ($C in $Csvs) {
     $Access   = [regex]::Match($D.Log, 'Access from this host: [^\r\n]+').Value
     $Status   = if ($D.Code -eq 0) { 'PASS' } elseif ($D.Code -eq 3) { 'WARN' } else { 'FAIL' }
     Add-Result 'C' $Status "$($C.Name): exit $($D.Code), $($D.Rows.Count) server(s), pre-flight blockers $Blockers, reboot state unknown $Unknown. $Access" ($Att | ForEach-Object { "!! $_" })
+    if (-not $SqlCredPath -and ($Att -match "Login failed for user 'ACCOUNT'")) {
+        Add-Result 'C' 'WARN' "$($C.Name): SQL used the logged-on user (ACCOUNT), which has no SQL login - run again with -SqlCredential DOMAIN\sqluser (test-plan.txt B2)"
+    }
 
     # Leak check of the bundle, and the 2.15.1 test (an error typed before the run)
     if ($D.Sanitizer -match 'RESULT: CLEAN') { Add-Result 'C' 'PASS' "$($C.Name): leak check CLEAN" }
@@ -433,7 +445,8 @@ else {
     $Ok    = @([regex]::Matches($U.Text, '(?m)^\s*(Windows Server \d{4}: KB\d+ - \d+ file\(s\) for -InstallOnly.*?)\s*$') | ForEach-Object { $_.Groups[1].Value })
     $NoF   = @([regex]::Matches($U.Text, '(?m)^\s*(Windows Server \d{4}: .*?(no update files found|left OUT|none DEPLOYED|no cumulative update).*?)\s*$') | ForEach-Object { $_.Groups[1].Value })
     $Fatal = [regex]::Match($U.Text, '(?m)^(ERROR: .+|No build confirmed.+)$').Value
-    if ($Fatal) { Add-Result 'D1' 'FAIL' $Fatal }
+    if ($Fatal -match 'RPC server is unavailable') { Add-Result 'D1' 'FAIL' $Fatal.Trim() @('WMI to the site server did not connect: wrong -SiteServer (it must be the server with the SMS Provider),', 'or TCP 135 + dynamic RPC ports blocked from this host:  Test-NetConnection <sccm server> -Port 135') }
+    elseif ($Fatal) { Add-Result 'D1' 'FAIL' $Fatal.Trim() }
     elseif ($NoF.Count) { Add-Result 'D1' 'WARN' "$($Ok.Count) version(s) with update files, $($NoF.Count) without" ($Ok + $NoF) }
     elseif ($Ok.Count) { Add-Result 'D1' 'PASS' "$($Ok.Count) version(s) with update files" $Ok }
     else { Add-Result 'D1' 'FAIL' "No version line in the output (exit $($U.Code)) - see LOCAL_ONLY_real_names\console_D1_builds.txt" }

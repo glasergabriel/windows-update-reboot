@@ -88,6 +88,9 @@ reboots every server in the CSV.
                              with example commands.
   Invoke-TestPlan.ps1        Runs every test of test-plan.txt that changes
                              nothing, writes one sanitized result file.
+  Update-FromGitHub.ps1      Downloads all files from GitHub into this
+                             folder; keeps your CSVs, settings and *.cred,
+                             old copies to _backup\<time>\ (-WhatIf first).
   readme.txt                 This file.
 
 Full built-in help:
