@@ -91,6 +91,9 @@ reboots every server in the CSV.
   Update-FromGitHub.ps1      Downloads all files from GitHub into this
                              folder; keeps your CSVs, settings and *.cred,
                              old copies to _backup\<time>\ (-WhatIf first).
+                             Behind a proxy: -Proxy http://<proxy>:<port>
+                             (-ProxyCredential DOMAIN\user if it wants
+                             another account than yours).
   readme.txt                 This file.
 
 Full built-in help:

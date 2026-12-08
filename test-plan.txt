@@ -41,12 +41,24 @@ A0. Get all files from GitHub (every time before testing)
             Invoke-WebRequest https://raw.githubusercontent.com/glasergabriel/windows-update-reboot/main/Update-FromGitHub.ps1 -OutFile C:\Scripts\stage-reboot\Update-FromGitHub.ps1 -UseBasicParsing
             Unblock-File C:\Scripts\stage-reboot\Update-FromGitHub.ps1
             C:\Scripts\stage-reboot\Update-FromGitHub.ps1
-  EXPECT  The versions (new / was / same), "Replaced" and "Added" lists.
+          Behind a proxy (address: Internet Options > Connections > LAN
+          settings on a PC that can browse, or ask the network team):
+            add  -Proxy http://proxy.corp.example:8080 -ProxyUseDefaultCredentials
+            to the Invoke-WebRequest line, and run the script with
+            -Proxy http://proxy.corp.example:8080
+          The proxy wants another account than yours: -ProxyCredential
+          DOMAIN\user (on both; asks for the password, saves nothing).
+  EXPECT  "Proxy: ... (from ...)" - which proxy was used, or "none".
+          The versions (new / was / same), "Replaced" and "Added" lists.
           Your waves CSVs, expected_builds.csv, Staged-Reboot.settings.psd1,
           *.cred and run folders are never touched; *.example.* files are
           only added when missing. Old copies go to _backup\<time>\.
-  IF NOT  "Download failed" -> this host cannot reach github.com (proxy,
-          firewall): open https://github.com in a browser on it.
+  IF NOT  "Download failed" - the line under it says what to do:
+          "No proxy was found" -> add -Proxy http://<proxy>:<port>.
+          "(407) Proxy Authentication Required" -> add -ProxyCredential
+            DOMAIN\user (or the account is wrong, if you gave one).
+          "Unable to connect" with a proxy -> wrong proxy address/port.
+          Else: open https://github.com in a browser on this host.
 
 A1. The right versions are in place
   DO      Select-String -Path C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Pattern '^\$ScriptVersion'
