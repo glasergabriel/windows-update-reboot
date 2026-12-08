@@ -336,7 +336,22 @@ RESULTS (fill in)
                                                        check CLEAN, error list
                                                        7 from this run, 249
                                                        older left out. PASS.
-  C2
+  B1     2026-12-08  admin host   mdev: SQL 1433 open  The SQL_AG node answers on
+                                                       1433 from the admin host
+                                                       (pre-flight "SQL 1433 ok").
+  B3     2026-12-08  admin host   mdev: PASS           No Windows client left
+                                                       (37 servers, all Server OS).
+  C2     2026-12-08  admin host   exit 3, 0 blockers   2.15.2, 37 servers, all
+                                                       builds OK, SCCM nothing
+                                                       missing, mail arrived,
+                                                       leak check CLEAN. ATTENTION:
+                                                       the 2nd node of the SQL
+                                                       cluster (SRV-10) is in
+                                                       plain wave Wave2B_SQL, so
+                                                       it is skipped. Fix: move it
+                                                       into Wave3A_SQL_AG, rerun.
+                                                       1 server WinRM blocked
+                                                       (not a blocker).
   D1
   D3
   D4
