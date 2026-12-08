@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Invoke-TestPlan.ps1 - version 1.1.1
+# Invoke-TestPlan.ps1 - version 1.1.2
 <#
 .SYNOPSIS
     Runs every test of test-plan.txt that changes NOTHING on a server, in
@@ -174,6 +174,12 @@ function Get-LogValue {
     $M = [regex]::Match($Log, [regex]::Escape($Label) + '\s*:\s*(\d+)')
     if ($M.Success) { return [int]$M.Groups[1].Value } else { return $null }
 }
+# "N x value [servers]" per group (servers named only for small groups)
+function Format-GroupLines {
+    param($Groups)
+    @($Groups | ForEach-Object { "$($_.Count) x $($_.Name)$(if ($_.Count -le 3) { ' [' + (($_.Group | ForEach-Object { $_.Server }) -join ', ') + ']' })" })
+}
+
 function Get-Attention { param([string]$Log) @([regex]::Matches($Log, '(?m)\s!! (.+?)\s*$') | ForEach-Object { $_.Groups[1].Value }) }
 
 # ------------------------------------------------------------------------------
@@ -335,8 +341,7 @@ if (-not $SqlCred) {
             elseif ($Missing.Count) { Add-Result 'B2' 'FAIL' $Text @("Missing on this replica: GRANT $($Missing -join ', ') TO [DOMAIN\account];  (ALTER can also be per AG: GRANT ALTER ON AVAILABILITY GROUP::[AGName])") }
             else { Add-Result 'B2' 'PASS' $Text }
         } catch {
-            $E = $_.Exception; while ($E.InnerException) { $E = $E.InnerException }
-            $Why = "$($E.Message)".Trim()
+            $Why = Get-InnermostMessage $_.Exception
             if ($Why -match 'untrusted domain|user name or password is incorrect|logon failure|locked|password has expired|disabled') { $Rejected = $Why }   # AD side: stop (lockout); "Login failed" is SQL side: try the next replica
             Add-Result 'B2' 'FAIL' "$($T.Label): $Why" $(if ($Why -match 'Login failed') { @('SQL has no login for this account on this replica: CREATE LOGIN [DOMAIN\account] FROM WINDOWS; plus the 3 GRANTs') })
         } finally { $Conn.Dispose() }
@@ -427,7 +432,7 @@ foreach ($C in $Csvs) {
     # C3: the report columns, grouped (aliases only)
     foreach ($Col in 'Access', 'SccmBefore', 'AppBefore', 'BuildCheck') {
         $Groups = @($D.Rows | Group-Object -Property { if ("$($_.$Col)") { "$($_.$Col)" } else { '(empty)' } } | Sort-Object -Property Count -Descending)
-        $Lines = @($Groups | ForEach-Object { "$($_.Count) x $($_.Name)$(if ($_.Count -le 3) { ' [' + (($_.Group | ForEach-Object { $_.Server }) -join ', ') + ']' })" })
+        $Lines = Format-GroupLines $Groups
         Add-Result 'C3' 'INFO' "$($C.Name): $Col" $Lines
     }
 }
@@ -458,7 +463,7 @@ foreach ($C in $Csvs) {
     if ($D.Code -eq 1 -and $D.Console -match 'Update-ExpectedBuilds') { Add-Result 'D3' 'SKIP' "$($C.Name): no expected builds file with update files yet (D1/D2 first)"; continue }
     if (-not $D.Log) { Add-Result 'D3' 'FAIL' "$($C.Name): the -InstallOnly dry run stopped (exit $($D.Code)) - see LOCAL_ONLY_real_names\console_D3_$($C.Tag).txt"; continue }
     $Would = @($D.Rows | Where-Object { $_.Action -eq 'DryRun (would install)' })
-    $Lines = @($D.Rows | Group-Object -Property Action | Sort-Object -Property Count -Descending | ForEach-Object { "$($_.Count) x $($_.Name)$(if ($_.Count -le 3) { ' [' + (($_.Group | ForEach-Object { $_.Server }) -join ', ') + ']' })" })
+    $Lines = Format-GroupLines @($D.Rows | Group-Object -Property Action | Sort-Object -Property Count -Descending)
     Add-Result 'D3' $(if ($D.Code -in 0, 3) { 'PASS' } else { 'FAIL' }) "$($C.Name): exit $($D.Code), $($Would.Count) server(s) would get the update" $Lines
 }
 

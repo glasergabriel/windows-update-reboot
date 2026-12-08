@@ -13,7 +13,8 @@ foreach ($V in 'SccmEvalStates', 'SccmBusyStates') {
     Assert-That ((Get-AssignmentText $V) -eq (Get-AssignmentText $V -Path $Local)) "`$$V identical"
 }
 
-. ([scriptblock]::Create((Get-FunctionText 'Format-Time', 'ConvertTo-DpUrls', 'Protect-Text', 'Get-HostAlias', 'Get-NextStep', 'Add-Mask', 'Get-UpdateSource', 'ConvertTo-FolderPaths' -Path $Local)))
+. ([scriptblock]::Create((Get-FunctionText 'Format-Time', 'ConvertTo-DpUrls', 'Protect-Text', 'Get-HostAlias', 'Get-NextStep', 'Add-Mask', 'Get-UpdateSource', 'ConvertTo-FolderPaths', 'Test-LockedFolder' -Path $Local)))
+. ([scriptblock]::Create((Get-AssignmentText 'AdminSids' -Path $Local)))
 
 Write-Host '=== Local update: distribution point URLs'
 $U = @(ConvertTo-DpUrls -Path '\\pkgsrv.corp.example\Updates\0f1e2d3c-aaaa-bbbb-cccc-123456789abc\windows10.0-kb5099999-x64.cab' -DpBase 'http://dp01.corp.example/')
@@ -101,9 +102,9 @@ Assert-That $Up 'fake distribution point started'
 $Cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $OsLabel = if ($Cv.ProductName -match 'Server') { 'Windows Server' } else { 'Windows 11' }
 function New-BuildsFile {
-    param([string]$Name, [int]$Ubr, [string]$Id = $Guid, [string]$File = 'windows10.0-kb5099999-x64.cab')
+    param([string]$Name, [int]$Ubr, [string]$Id = $Guid, [string]$File = 'windows10.0-kb5099999-x64.cab', [string]$Kb = 'KB5099999')
     $P = Join-Path $Root $Name
-    @('os,build,kb,released,files', "$OsLabel,$($Cv.CurrentBuildNumber).$Ubr,KB5099999,2026-12-08,`"\\pkgsrv.corp.example\Updates\$Id\$File`"") | Set-Content -LiteralPath $P -Encoding Ascii
+    @('os,build,kb,released,files', "$OsLabel,$($Cv.CurrentBuildNumber).$Ubr,$Kb,2026-12-08,`"\\pkgsrv.corp.example\Updates\$Id\$File`"") | Set-Content -LiteralPath $P -Encoding Ascii
     return $P
 }
 function Invoke-Local {
@@ -157,6 +158,21 @@ Assert-That ($LASTEXITCODE -eq 0 -and $Out -match 'would install KB5099999') 'fo
 Write-Host '=== Local update: file not in the folder'
 $R = Invoke-Local 'folder-missing' "-BuildsPath '$Missing' -DistributionPoint '$Folder'"
 Assert-That ($R.Code -eq 1 -and $R.Out -match 'not found in the folder') 'FAILED, names the folder' "exit $($R.Code)"
+
+Write-Host '=== Local update: kb that is not KB + digits'
+$BadKb = New-BuildsFile 'badkb.csv' ([int]$Cv.UBR + 100) -Kb '..\..\Windows'
+$R = Invoke-Local 'badkb' "-BuildsPath '$BadKb' -DistributionPoint '$Dp'"
+Assert-That ($R.Code -eq 1 -and $R.Out -match 'is not like KB5012345') 'FAILED, no folder made from it' "exit $($R.Code)"
+
+Write-Host '=== Local update: work folder lock check'
+$Plain = Join-Path $Work 'plain-folder'
+$null = New-Item -ItemType Directory -Path $Plain -Force
+$Junction = Join-Path $Work 'junction'
+$null = & cmd.exe /c mklink /J "$Junction" "$Plain"
+Assert-That (-not (Test-LockedFolder (Join-Path $Work 'no-such-folder'))) 'missing folder: not locked'
+Assert-That (-not (Test-LockedFolder $Plain)) 'folder with inherited user rights: not locked'
+Assert-That ((Test-Path -LiteralPath $Junction) -and -not (Test-LockedFolder $Junction)) 'junction: not locked'
+cmd.exe /c rmdir "$Junction"
 
 Write-Host '=== Local update: build OK'
 $Same = New-BuildsFile 'same.csv' ([int]$Cv.UBR)

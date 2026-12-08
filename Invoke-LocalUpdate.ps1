@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Invoke-LocalUpdate.ps1 - version 1.1.0
+# Invoke-LocalUpdate.ps1 - version 1.2.0
 <#
 .SYNOPSIS
     Patches THIS server the way Staged-Reboot.ps1 does, run locally by a
@@ -116,9 +116,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.2.0'
 $Stamp   = Get-Date -Format 'yyyy-MM-dd_HHmmss'
 $EventSource = 'StagedReboot-Local'
+$AdminSids   = @('S-1-5-18', 'S-1-5-32-544')   # SYSTEM, Administrators
 $RebootGuardHours = 12
 
 # ==============================================================================
@@ -375,6 +376,18 @@ function Write-Log {
     if ($LogFile) { try { Add-Content -LiteralPath $LogFile -Value $Safe -Encoding UTF8 } catch {} }
 }
 
+# True when only SYSTEM and Administrators own and may use the folder, and it
+# is no link (junction).
+function Test-LockedFolder {
+    param([string]$Path)
+    $Item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $Item -or ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    $Acl = Get-Acl -LiteralPath $Path
+    $Sid = [Security.Principal.SecurityIdentifier]
+    $Others = @($Acl.GetAccessRules($true, $true, $Sid) | Where-Object { $_.IdentityReference.Value -notin $AdminSids })
+    return ($Acl.AreAccessRulesProtected -and $Acl.GetOwner($Sid).Value -in $AdminSids -and $Others.Count -eq 0)
+}
+
 function Read-State {
     $F = Join-Path $WorkDir 'state.json'
     if (-not (Test-Path -LiteralPath $F)) { return $null }
@@ -430,6 +443,9 @@ foreach ($N in 'BuildsPath', 'DistributionPoint') {
     }
 }
 
+# -MailTo a,b from a scheduled task arrives as one string
+$MailTo = @($MailTo | ForEach-Object { "$_" -split '[,;]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
 if ($RegisterTask -or $UnregisterTask) {
     $CheckName = "$TaskName - check after boot"
     if ($UnregisterTask) {
@@ -441,7 +457,7 @@ if ($RegisterTask -or $UnregisterTask) {
     }
     if (-not $BuildsPath -or -not $DistributionPoint) { Write-Host '-RegisterTask needs -BuildsPath and -DistributionPoint.' -ForegroundColor Red; exit 1 }
     $Common = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -BuildsPath `"$BuildsPath`" -DistributionPoint `"$DistributionPoint`" -WorkDir `"$WorkDir`""
-    if ($MailSmtpServer -and $MailTo -and $MailFrom) { $Common += " -MailSmtpServer `"$MailSmtpServer`" -MailTo `"$(@($MailTo | ForEach-Object { "$_" -split '[,;]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ',')`" -MailFrom `"$MailFrom`"" }
+    if ($MailSmtpServer -and $MailTo -and $MailFrom) { $Common += " -MailSmtpServer `"$MailSmtpServer`" -MailTo `"$($MailTo -join ',')`" -MailFrom `"$MailFrom`"" }
     $RunArgs = "$Common -Live -ShutdownGraceSeconds $ShutdownGraceSeconds$(if ($NoReboot) { ' -NoReboot' })"
     $Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $Settings  = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 4) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
@@ -463,8 +479,6 @@ if ($RegisterTask -or $UnregisterTask) {
 # ------------------------------------------------------------------------------
 # Main
 # ------------------------------------------------------------------------------
-# -MailTo a,b from a scheduled task arrives as one string
-$MailTo = @($MailTo | ForEach-Object { "$_" -split '[,;]' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $Mode  = if ($AfterBoot) { 'AFTER-BOOT' } elseif ($Live) { 'LIVE' } else { 'DRYRUN' }
 $Alias = Get-HostAlias $env:COMPUTERNAME
 Add-Mask $env:COMPUTERNAME $Alias
@@ -479,6 +493,26 @@ if ($env:USERDOMAIN -and $env:USERDOMAIN -ne $env:COMPUTERNAME -and $env:USERDOM
 $script:BuildText = ''
 $script:ExpectedText = ''
 
+# Elevated (the SYSTEM task, -Live): WorkDir is locked to SYSTEM and
+# Administrators. Under C:\ProgramData any user can create folders: a folder or
+# junction made there in advance would send SYSTEM's writes and deletes
+# elsewhere. A folder that is not locked yet is checked for links, then locked.
+$Me = [Security.Principal.WindowsIdentity]::GetCurrent()
+$IsAdmin = (New-Object Security.Principal.WindowsPrincipal($Me)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($IsAdmin -and -not (Test-LockedFolder $WorkDir)) {
+    $Link = @(Get-Item -LiteralPath $WorkDir -Force -ErrorAction SilentlyContinue) + @(Get-ChildItem -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue) |
+        Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Select-Object -First 1
+    if (-not $Link) {
+        $null = New-Item -ItemType Directory -Path $WorkDir -Force
+        $null = & icacls.exe $WorkDir /setowner '*S-1-5-32-544' /T /C /L /Q
+        $null = & icacls.exe $WorkDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q
+        if (Get-ChildItem -LiteralPath $WorkDir -Force) { $null = & icacls.exe (Join-Path $WorkDir '*') /reset /T /C /L /Q }
+    }
+    if ($Link -or -not (Test-LockedFolder $WorkDir)) {
+        Write-Host "$WorkDir $(if ($Link) { "contains a link ($($Link.FullName))" } else { 'could not be locked to SYSTEM and Administrators' }) - delete it, then run again. Nothing done." -ForegroundColor Red
+        exit 1
+    }
+}
 $null = New-Item -ItemType Directory -Path (Join-Path $WorkDir 'logs') -Force
 $LogFile = Join-Path $WorkDir "logs\$Stamp`_$($Mode.ToLower()).log"
 Set-Content -LiteralPath (Join-Path $WorkDir 'LOCAL_ONLY_real_names.txt') -Encoding ASCII -Value @(
@@ -488,8 +522,7 @@ Set-Content -LiteralPath (Join-Path $WorkDir 'LOCAL_ONLY_real_names.txt') -Encod
 $script:Mutex = New-Object System.Threading.Mutex($false, 'Global\StagedRebootLocalUpdate')
 if (-not $script:Mutex.WaitOne(0)) { Write-Log 'Another run is active on this server - nothing done.' 'WARN'; exit 3 }
 
-Write-Log "Invoke-LocalUpdate $ScriptVersion | Mode: $Mode | host $Alias | as $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
-$IsAdmin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+Write-Log "Invoke-LocalUpdate $ScriptVersion | Mode: $Mode | host $Alias | as $($Me.Name)"
 if (-not $IsAdmin -and $Live) { Complete-Run 'FAILED' '-Live needs administrator rights (run elevated, or as the SYSTEM task)' 1 }
 
 try {
@@ -547,6 +580,8 @@ try {
         $Exp = [PSCustomObject]@{ Build = [int]$Matches[1]; Ubr = [int]$Matches[2]; Label = $Label; Kb = "$($R.kb)".Trim()
                                   Files = @("$($R.files)" -split '\|' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
     }
+    # kb goes into a folder name under WorkDir: only KB + digits (the file may come over plain HTTP)
+    if ($Exp -and $Exp.Kb -and $Exp.Kb -notmatch '^KB\d{6,8}$') { Complete-Run 'FAILED' "expected builds file: kb '$($Exp.Kb)' is not like KB5012345" 1 }
     if ($Exp) {
         $script:ExpectedText = "10.0.$($Exp.Build).$($Exp.Ubr)"
         Write-Log "Expected: $($Exp.Label) $($Exp.Kb) -> $($script:ExpectedText) or newer; $($Exp.Files.Count) update file(s)"

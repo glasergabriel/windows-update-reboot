@@ -471,7 +471,7 @@ How it works
          pending reboot) is left to SCCM.
        * the update files are readable from the admin host
   3. For those servers, all at once: the files are copied to
-     C:\Windows\Temp\StagedReboot-Install\<KB> on the server (needs 3x
+     C:\Windows\StagedReboot-Install\<KB> on the server (needs 3x
      their size + 2 GB free on C:), and DISM /Add-Package /NoRestart is
      started there (WMI over DCOM, else WinRM). wusa.exe is not used: it
      refuses to run in a remote session.
@@ -585,6 +585,10 @@ Set up (on each server, elevated PowerShell 5.1)
      Remove: -UnregisterTask.
 
 Results (on the server)
+  C:\ProgramData\StagedReboot-Local is locked to SYSTEM and Administrators
+        on the first elevated run (any user may create folders under
+        ProgramData). A run refuses to start if it finds a link (junction)
+        in it: delete the folder, then run again.
   C:\ProgramData\StagedReboot-Local\logs\<time>_<mode>.log
         - no server names or IP addresses: the server is HOST-xxxxxx (the
           same alias every run), the DP is DP
@@ -1094,6 +1098,22 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.16.1 Security review: -InstallOnly writes the update files and
+         install.cmd to C:\Windows\StagedReboot-Install\<KB> (was
+         C:\Windows\Temp\...: any user could create that folder first and
+         change install.cmd before it ran as admin). The kb column must be
+         KB + digits. The old C:\Windows\Temp\StagedReboot-Install folder
+         on the servers can be deleted.
+         Simpler code, same behaviour: one failure cache helper (event log,
+         WinRM, WMI, SCCM), one lock-skip helper, the SQL port parsed in one
+         place, the report's "needs attention" actions listed once. Run
+         markers are rewritten at most every 15 min (was every poll; stale
+         after 6 h).
+  Update-ExpectedBuilds.ps1 1.7.1: one connection to the SMS Provider per
+         run (was one per query).
+  Invoke-LocalUpdate.ps1 1.2.0: the work folder is locked to SYSTEM and
+         Administrators (no run if it contains a link); kb must be KB +
+         digits (the file may come over plain HTTP).
   Invoke-LocalUpdate.ps1 1.1.0: update files also from a folder
          (-DistributionPoint / -UpdateFolder C:\Updates, a share, or the
          .cab path). Relative paths are made full (for the task).

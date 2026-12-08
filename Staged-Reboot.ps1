@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.16.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.16.1   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -153,7 +153,7 @@
     up to 30 min for SCCM, then reboots it with its wave's rules, or skips it.
 
     -InstallOnly: copies the update files (.msu/.cab from the SCCM package
-    source) to C:\Windows\Temp\StagedReboot-Install\<KB> on the server
+    source) to C:\Windows\StagedReboot-Install\<KB> on the server
     (needs 3x their size + 2 GB free on C:), starts DISM /Add-Package
     /NoRestart there (WMI/DCOM, else WinRM), waits up to 90 min for all
     servers, then deletes the copied files (dism.txt / dism_full.log stay).
@@ -315,7 +315,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.16.0'
+$ScriptVersion = '2.16.1'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -366,10 +366,15 @@ $ClusterSkip               = @{}       # Server -> reason: not rebooted in this 
 $LockRelPath               = 'C$\ProgramData\Staged-Reboot\run.lock'   # run lock marker, under \\<server>\
 $LockStaleHours            = 6         # a marker not refreshed for this long belongs to a dead run
 $LocksHeld                 = @{}       # Server -> marker path this run wrote (removed at the end)
+$LockRefreshMinutes        = 15        # this run's markers are rewritten at most this often
+$LocksRefreshedAt          = [datetime]::MinValue
+$SqlSkipActions            = @('Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Skipped (SQL cluster check)')
+$SccmSkipActions           = @('Skipped (SCCM busy)', 'Deferred (SCCM busy)')
+$InstallBadPattern         = '^Install (FAILED|not applicable|still running)'
 $SccmBusyWaitMinutes       = 30        # after the last wave: max wait for SCCM installs to finish
 $SccmPollSeconds           = 60
 $SccmDeferred              = New-Object System.Collections.Generic.List[string]   # servers SCCM was busy on
-$InstallRelDir             = 'C$\Windows\Temp\StagedReboot-Install'   # -InstallOnly: update files + logs, under \\<server>\
+$InstallRelDir             = 'C$\Windows\StagedReboot-Install'   # -InstallOnly (only admins can create folders in C:\Windows; in C:\Windows\Temp any user could pre-create it and change install.cmd): update files + logs, under \\<server>\
 $InstallTimeoutMinutes     = 90        # -InstallOnly: max wait for DISM on all servers
 $InstallPollSeconds        = 30
 $AppCheckMinutes           = 10        # app check after a reboot: max wait for services / URL
@@ -881,12 +886,26 @@ function Get-DnsSummary {
 # a blocked RPC call can hang for 20+ s and status checks run every few seconds.
 # Returns Session + Reader (close with Close-RemoteSystemLog). Throws on failure.
 # ------------------------------------------------------------------------------
-$EventLogFailures = @{}
+$EventLogFailures    = @{}
+$FailureRetryMinutes = 5   # event log, WinRM and WMI: no new try this soon after a failure
+
+# The failure of $Name in a failure cache while it is recent, else $null.
+function Get-RecentFailure {
+    param([hashtable]$Cache, [string]$Name)
+    $F = $Cache[$Name]
+    if ($null -ne $F -and ((Get-Date) - $F.At).TotalMinutes -lt $FailureRetryMinutes) { return $F }
+    return $null
+}
+
+function Set-RecentFailure {
+    param([hashtable]$Cache, [string]$Name, [string]$Reason)
+    $Cache[$Name] = [PSCustomObject]@{ At = Get-Date; Reason = $Reason }
+}
 
 function Open-RemoteSystemLog {
     param([string]$ComputerName, [string]$XPath)
-    $Failure = $EventLogFailures[$ComputerName]
-    if ($null -ne $Failure -and ((Get-Date) - $Failure.At).TotalMinutes -lt 5) { throw $Failure.Reason }
+    $Failure = Get-RecentFailure $EventLogFailures $ComputerName
+    if ($Failure) { throw $Failure.Reason }
 
     $Session = $null
     try {
@@ -902,7 +921,7 @@ function Open-RemoteSystemLog {
     } catch {
         if ($null -ne $Session) { $Session.Dispose() }
         $Reason = "event log not reachable over RPC: $(Get-InnermostMessage $_.Exception)"
-        $EventLogFailures[$ComputerName] = [PSCustomObject]@{ At = Get-Date; Reason = $Reason }
+        Set-RecentFailure $EventLogFailures $ComputerName $Reason
         throw $Reason
     }
 }
@@ -1112,10 +1131,8 @@ $WinRmOptions  = New-PSSessionOption -OpenTimeout 15000 -OperationTimeout 30000 
 
 function Get-StateViaWinRm {
     param([string]$ComputerName)
-    $Failure = $WinRmFailures[$ComputerName]
-    if ($null -ne $Failure -and ((Get-Date) - $Failure.At).TotalMinutes -lt 5) {
-        return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Failure.Reason }
-    }
+    $Failure = Get-RecentFailure $WinRmFailures $ComputerName
+    if ($Failure) { return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Failure.Reason } }
     try {
         $R = Invoke-Command -ComputerName $ComputerName -SessionOption $WinRmOptions -ErrorAction Stop -ScriptBlock {
             $Cv   = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
@@ -1134,7 +1151,7 @@ function Get-StateViaWinRm {
         if ($R.Build -notmatch '^\d+$' -or $R.Ubr -notmatch '^\d+$') { throw "CurrentBuildNumber '$($R.Build)' / UBR '$($R.Ubr)' not usable" }
     } catch {
         $Reason = "PowerShell remoting failed: $(Get-InnermostMessage $_.Exception)"
-        $WinRmFailures[$ComputerName] = [PSCustomObject]@{ At = Get-Date; Reason = $Reason }
+        Set-RecentFailure $WinRmFailures $ComputerName $Reason
         return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Reason }
     }
     $WinRmFailures.Remove($ComputerName)
@@ -1156,10 +1173,8 @@ $HklmHive    = [uint32]2147483650   # HKEY_LOCAL_MACHINE for StdRegProv
 
 function Get-StateViaWmi {
     param([string]$ComputerName)
-    $Failure = $WmiFailures[$ComputerName]
-    if ($null -ne $Failure -and ((Get-Date) - $Failure.At).TotalMinutes -lt 5) {
-        return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Failure.Reason }
-    }
+    $Failure = Get-RecentFailure $WmiFailures $ComputerName
+    if ($Failure) { return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Failure.Reason } }
     $Cim = $null
     try {
         $null = Test-TcpPort -ComputerName $ComputerName -Port 135 -TimeoutMs 1500
@@ -1191,7 +1206,7 @@ function Get-StateViaWmi {
         if ($R.Build -notmatch '^\d+$' -or $R.Ubr -notmatch '^\d+$') { throw "CurrentBuildNumber '$($R.Build)' / UBR '$($R.Ubr)' not usable" }
     } catch {
         $Reason = "WMI (DCOM) failed: $((Get-InnermostMessage $_.Exception).TrimEnd('.'))"
-        $WmiFailures[$ComputerName] = [PSCustomObject]@{ At = Get-Date; Reason = $Reason }
+        Set-RecentFailure $WmiFailures $ComputerName $Reason
         return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Reason }
     } finally {
         if ($null -ne $Cim) { Remove-CimSession -CimSession $Cim -ErrorAction SilentlyContinue }
@@ -1409,6 +1424,18 @@ function Get-F5Paths {
     return [PSCustomObject]@{ Health = $Health; Backup = "$Health.bak"; Leaf = (Split-Path -Path $Health -Leaf) }
 }
 
+# BOTH / InPool / DRAINED (only the .bak) / NoHealthFile
+function Get-F5FileState {
+    param([string]$Server)
+    $P = Get-F5Paths -Server $Server
+    $HasHealth = Test-Path -LiteralPath $P.Health
+    $HasBackup = Test-Path -LiteralPath $P.Backup
+    if ($HasHealth -and $HasBackup) { return 'BOTH' }
+    if ($HasHealth) { return 'InPool' }
+    if ($HasBackup) { return 'DRAINED' }
+    return 'NoHealthFile'
+}
+
 # Returns $true when the restore step applies after the reboot: the node is out
 # of the pool (live), or would be (dry run - Exit-F5Drain then only logs).
 function Enter-F5Drain {
@@ -1623,8 +1650,7 @@ function Initialize-SqlCredential {
         # certain. 1326 (bad user name or password) is certain only for an account
         # of this host's own domain or a local one: for a domain this host cannot
         # reach through a trust, Windows also answers 1326.
-        $AcctDomain = if ($User -match '^([^\\]+)\\') { $Matches[1] } elseif ($User -match '@(.+)$') { $Matches[1] } else { '' }
-        $OwnDomain = $AcctDomain -in @('', '.', $env:COMPUTERNAME, $env:USERDOMAIN, $env:USERDNSDOMAIN)
+        $OwnDomain = $DomPart -in @('', '.', $env:COMPUTERNAME, $env:USERDOMAIN, $env:USERDNSDOMAIN)
         if ($Code -in 1327, 1330, 1331, 1909 -or ($Code -eq 1326 -and $OwnDomain)) {
             Stop-SqlWork "SQL account ${User}: $($Err.Message.TrimEnd('.')) (Win32 error $Code)" -NoSql
             return
@@ -1674,13 +1700,8 @@ function Invoke-SqlQuery {
     )
     if ($script:SqlDisabled) { throw "SQL not used in this run ($script:SqlDisabled)" }
     $Sw = New-Stopwatch
-    # Host and TCP port of the instance: "host,port" uses that port, a default
-    # instance uses 1433. A named instance ("host\name") gets its port from the
-    # SQL Browser service, so there is no fixed port to check up front.
-    $SqlHost, $SqlPort = ($Instance -replace '^tcp:', '') -split ',', 2
-    $Named = $SqlHost -match '\\'
-    $SqlHost = ($SqlHost -split '\\', 2)[0]
-    $SqlPort = if ($SqlPort) { [int]$SqlPort } else { 1433 }
+    # $null for a named instance: no fixed port to check up front
+    $Tcp = Get-SqlTcpTarget $Instance
     $Builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
     # tcp: forces TCP. Without it SqlClient falls back to named pipes over SMB
     # when TCP fails, and that SMB logon sends the SQL account (1326 / access
@@ -1696,10 +1717,10 @@ function Invoke-SqlQuery {
         # Port check BEFORE the connection: when the SQL port is closed from this
         # host, stop here - the SQL account is not used, so a blocked port can
         # never count as a bad password or lock the account out.
-        if (-not $Named) {
-            try { $PortMs = Test-TcpPort -ComputerName $SqlHost -Port $SqlPort -TimeoutMs 3000 }
-            catch { throw "SQL port check: TCP $SqlPort is not reachable from this host ($(Get-InnermostMessage $_.Exception)) - not connected, the SQL account was not used" }
-            if (-not $SqlSeen.ContainsKey($Instance)) { Write-Log "[SQL][$Instance] Port check: TCP $SqlPort open ($PortMs ms)" 'TRACE' -Code 'sql.port' }
+        if ($Tcp) {
+            try { $PortMs = Test-TcpPort -ComputerName $Tcp.Host -Port $Tcp.Port -TimeoutMs 3000 }
+            catch { throw "SQL port check: TCP $($Tcp.Port) is not reachable from this host ($(Get-InnermostMessage $_.Exception)) - not connected, the SQL account was not used" }
+            if (-not $SqlSeen.ContainsKey($Instance)) { Write-Log "[SQL][$Instance] Port check: TCP $($Tcp.Port) open ($PortMs ms)" 'TRACE' -Code 'sql.port' }
         }
         if ($SqlIdentity) {
             # -SqlCredential: authenticate as that account. Windows sends the
@@ -1772,10 +1793,9 @@ function Invoke-SqlQuery {
     }
 }
 
-# replica_server_name is HOST or HOST\INSTANCE; short host names get the domain suffix.
-# Host and TCP port of a SQL instance for the pre-flight probe: "host,port",
-# or 1433 for a default instance. $null for a named instance ("host\name"),
-# whose port comes from the SQL Browser.
+# Host and TCP port of a SQL instance (pre-flight probe and Invoke-SqlQuery):
+# "host,port", or 1433 for a default instance. $null for a named instance
+# ("host\name"), whose port comes from the SQL Browser.
 function Get-SqlTcpTarget {
     param([string]$Instance)
     $H, $P = ($Instance -replace '^tcp:', '') -split ',', 2
@@ -1783,6 +1803,7 @@ function Get-SqlTcpTarget {
     return [PSCustomObject]@{ Host = $H; Port = $(if ($P) { [int]$P } else { 1433 }) }
 }
 
+# replica_server_name is HOST or HOST\INSTANCE; short host names get the domain suffix.
 function Resolve-SqlInstance {
     param([string]$Name)
     $HostPart, $InstancePart = $Name -split '\\', 2
@@ -2295,6 +2316,27 @@ function Lock-Server {
 }
 
 # Removes this run's markers. Never throws.
+# Takes the server's marker. When another run holds it: marks the server as
+# skipped, logs why and returns $true (the caller leaves the server alone).
+function Test-SkipLocked {
+    param([string]$Server, $St)
+    $Reason = Lock-Server -Server $Server
+    if (-not $Reason) { return $false }
+    $St.Action = 'Skipped (locked by another run)'
+    $St.Error  = $Reason
+    Write-Log "[Lock][$Server] SKIPPED - $Reason. Nothing was changed on this server." 'WARN' -Code 'server.skip.locked'
+    return $true
+}
+
+# Rewrites this run's markers so no other run takes them as stale. Called in
+# every wait loop, but writes at most every $LockRefreshMinutes (each marker
+# is a few SMB round trips; stale only after $LockStaleHours).
+function Update-RunLocks {
+    if (((Get-Date) - $script:LocksRefreshedAt).TotalMinutes -lt $LockRefreshMinutes) { return }
+    foreach ($S in @($LocksHeld.Keys)) { $null = Lock-Server -Server $S }
+    $script:LocksRefreshedAt = Get-Date
+}
+
 function Unlock-AllServers {
     foreach ($Server in @($LocksHeld.Keys)) {
         $Path = $LocksHeld[$Server]
@@ -2360,8 +2402,8 @@ function Get-SccmUpdateState {
     $Result = $null
     foreach ($Protocol in 'Dcom', 'Wsman') {
         $Cache = if ($Protocol -eq 'Dcom') { $WmiFailures } else { $WinRmFailures }
-        $F = $Cache[$Server]
-        if ($null -ne $F -and ((Get-Date) - $F.At).TotalMinutes -lt 5) { $Errors.Add("$Protocol skipped (failed $([math]::Round(((Get-Date) - $F.At).TotalSeconds)) s ago)"); continue }
+        $F = Get-RecentFailure $Cache $Server
+        if ($F) { $Errors.Add("$Protocol skipped (failed $([math]::Round(((Get-Date) - $F.At).TotalSeconds)) s ago)"); continue }
         $Cim = $null
         try {
             if ($Protocol -eq 'Dcom') {
@@ -2550,13 +2592,7 @@ function Invoke-InstallStage {
             Write-Log "[Install][$Server] $($D.Action)" $(if ($D.Action -like 'Install not needed*') { 'DEBUG' } else { 'INFO' }) -Code 'install.decision'
             continue
         }
-        $LockReason = Lock-Server -Server $Server
-        if ($LockReason) {
-            $St.Action = 'Skipped (locked by another run)'
-            $St.Error  = $LockReason
-            Write-Log "[Lock][$Server] SKIPPED - $LockReason. Nothing was changed on this server." 'WARN' -Code 'server.skip.locked'
-            continue
-        }
+        if (Test-SkipLocked -Server $Server -St $St) { continue }
         $What = "$($Exp.Kb) ($(@($Exp.Files | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -join ', ')), build $($Pre.BuildVer) -> 10.0.$($Exp.Build).$($Exp.Ubr), $(switch ($St.SccmState) { 'NoClient' { 'no SCCM client' } 'Error' { 'SCCM install failed' } default { 'SCCM lists no missing update: not deployed to it' } })"
         if ($DryRun) {
             $St.Action = 'DryRun (would install)'
@@ -2586,7 +2622,7 @@ function Invoke-InstallStage {
     $Deadline = (Get-Date).AddMinutes($InstallTimeoutMinutes)
     while ($Running.Count -gt 0 -and (Get-Date) -lt $Deadline) {
         Start-Sleep -Seconds $InstallPollSeconds
-        foreach ($S in @($LocksHeld.Keys)) { $null = Lock-Server -Server $S }
+        Update-RunLocks
         foreach ($Server in @($Running.Keys)) {
             $Ctx.Server = $Server
             $R = $null
@@ -2832,13 +2868,7 @@ function Invoke-Wave {
             }
 
             # Another run working on this server: hands off
-            $LockReason = Lock-Server -Server $Server
-            if ($LockReason) {
-                $St.Action = 'Skipped (locked by another run)'
-                $St.Error  = $LockReason
-                Write-Log "[Lock][$Server] SKIPPED - $LockReason. Nothing was changed on this server." 'WARN' -Code 'server.skip.locked'
-                continue
-            }
+            if (Test-SkipLocked -Server $Server -St $St) { continue }
             # SCCM still downloading/installing an update: no reboot now
             $Sccm = Get-SccmUpdateState -Server $Server
             if ($Sccm.State -eq 'Busy') {
@@ -3109,7 +3139,7 @@ function Write-HtmlReport {
         & $Add "<tr class=wave><td colspan=$($Cols.Count)>$WaveNo. $(& $Enc $W) <span class=small>($($Members.Count) server$(if ($Members.Count -ne 1) { 's' }))</span>$Tag</td></tr>`n"
         foreach ($Server in $Members) {
             $R   = $ByServer[$Server]
-            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in @('Error', 'Skipped (reboot state unknown)', 'Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Skipped (SQL cluster check)', 'Skipped (SCCM busy)', 'Deferred (SCCM busy)', 'Skipped (locked by another run)', 'Skipped (wave stopped)', 'Not reached')) -or ($R.Action -like 'Install FAILED*') -or ($R.Action -like 'Install not applicable*') -or ($R.Action -like 'Install still running*') -or
+            $Bad = ($R.Status -in @('Unreachable', 'NOT REBOOTED')) -or ($R.Action -in (@('Error', 'Skipped (reboot state unknown)', 'Skipped (locked by another run)', 'Skipped (wave stopped)', 'Not reached') + $SqlSkipActions + $SccmSkipActions)) -or ($R.Action -match $InstallBadPattern) -or
                    $R.BuildAttention -or $R.SqlAttention -or ($R.F5State -eq 'DRAINED') -or $R.AppAttention
             $RowClass = if ($Bad) { 'bad' } elseif ($R.Status -eq 'Rebooted') { 'good' } else { '' }
             $CheckClass = if ($R.BuildCheck -eq 'OK') { 'ok' } elseif ($R.BuildAttention) { 'badt' } else { 'warnt' }
@@ -3443,6 +3473,7 @@ try {
                 Stop-Run "Expected builds file line ${Line}: build '$Text' is not like 20348.2762. Nothing was changed."
             }
             $B     = [int]$Matches[1]
+            $Ubr   = [int]$Matches[2]   # before any other -match changes $Matches
             $Label = "$($R.os)".Trim()
             # A row whose os label names no "Server" (e.g. "Windows 11 24H2") is for clients
             $Key   = Get-BuildKey -Build $B -OsName $(if ($Label) { $Label } else { 'Server' })
@@ -3456,7 +3487,10 @@ try {
                     $Files = @()
                 }
             }
-            $ExpectedBuilds[$Key] = [PSCustomObject]@{ Build = $B; Ubr = [int]$Matches[2]; Label = $Label; Kb = "$($R.kb)".Trim(); Files = $Files }
+            # kb goes into a folder name and the DISM command line: only KB + digits
+            $Kb = "$($R.kb)".Trim()
+            if ($Kb -and $Kb -notmatch '^KB\d{6,8}$') { Stop-Run "Expected builds file line ${Line}: kb '$Kb' is not like KB5012345. Nothing was changed." }
+            $ExpectedBuilds[$Key] = [PSCustomObject]@{ Build = $B; Ubr = $Ubr; Label = $Label; Kb = $Kb; Files = $Files }
         }
         if ($ExpectedBuilds.Count -eq 0) { Stop-Run "Expected builds file $ExpectedBuildsPath has no build values. Nothing was changed." }
         if ($InstallOnly -and @($ExpectedBuilds.Values | Where-Object { $_.Files.Count -gt 0 -and $_.Kb }).Count -eq 0) {
@@ -3624,10 +3658,7 @@ try {
             $St.SccmMissing = @($Sccm.Updates).Count
             if ($Sccm.State -ne 'Ready') { Write-Log "[Pre-Check][$Server] $($Sccm.Text)" $(if ($Sccm.State -eq 'NoClient') { 'INFO' } else { 'WARN' }) -Code 'precheck.sccm' }
             if ($St.Wave -like $F5WaveTag -and -not $InstallOnly) {
-                $F5P = Get-F5Paths -Server $Server
-                $HasH = Test-Path -LiteralPath $F5P.Health
-                $HasB = Test-Path -LiteralPath $F5P.Backup
-                $St.F5Before = if ($HasH -and $HasB) { 'BOTH' } elseif ($HasH) { 'InPool' } elseif ($HasB) { 'DRAINED' } else { 'NoHealthFile' }
+                $St.F5Before = Get-F5FileState -Server $Server
             }
             if ((Test-HasAppCheck $St) -and -not $InstallOnly) {
                 $App = Get-AppHealth -Server $Server -St $St
@@ -3728,7 +3759,7 @@ try {
     try {
         if ($InstallOnly) { Invoke-InstallStage }
         foreach ($WaveName in $WavesToRun) {
-            foreach ($S in @($LocksHeld.Keys)) { $null = Lock-Server -Server $S }   # refresh the markers
+            Update-RunLocks
             Invoke-Wave -WaveName $WaveName -Servers $WaveGroups[$WaveName].ToArray()
         }
 
@@ -3747,7 +3778,7 @@ try {
                     $Busy = @($Busy | Where-Object { $Ctx.Server = $_; (Get-SccmUpdateState -Server $_ -Level 'TRACE').State -eq 'Busy' })
                     $Ctx.Server = ''
                     if ($Busy.Count -eq 0 -or (Get-Date) -ge $Deadline) { break }
-                    foreach ($S in @($LocksHeld.Keys)) { $null = Lock-Server -Server $S }
+                    Update-RunLocks
                     Start-Sleep -Seconds $SccmPollSeconds
                 }
                 Write-Log "[SCCM] Wait done$(if ($Busy.Count) { "; still busy: $($Busy -join ', ') (will be skipped)" } else { ': SCCM finished on all of them' })." $(if ($Busy.Count) { 'WARN' } else { 'INFO' }) -Code 'sccm.final.end'
@@ -3818,10 +3849,8 @@ try {
             if ($null -eq $Post) {
                 $F5State = 'Unknown'
             } else {
-                $P = Get-F5Paths -Server $Server
-                $F5State = if (Test-Path -LiteralPath $P.Health) { 'InPool' }
-                           elseif (Test-Path -LiteralPath $P.Backup) { 'DRAINED' }
-                           else { 'NoHealthFile' }
+                $F5State = Get-F5FileState -Server $Server
+                if ($F5State -eq 'BOTH') { $F5State = 'InPool' }   # the health file is there
             }
         }
 
@@ -3988,14 +4017,14 @@ try {
     $Unreachable  = @($Summary | Where-Object { $_.Status -eq 'Unreachable' }).Count
     $Skipped      = @($Summary | Where-Object { $_.Action -eq 'Skipped (no reboot required)' }).Count
     $SkipUnknown  = @($Summary | Where-Object { $_.Action -eq 'Skipped (reboot state unknown)' })
-    $SqlSkipped   = @($Summary | Where-Object { $_.Action -in @('Skipped (SQL error)', 'Skipped (SQL_AG stopped)', 'Skipped (SQL cluster check)') })
-    $SccmSkipped  = @($Summary | Where-Object { $_.Action -in @('Skipped (SCCM busy)', 'Deferred (SCCM busy)') })
+    $SqlSkipped   = @($Summary | Where-Object { $_.Action -in $SqlSkipActions })
+    $SccmSkipped  = @($Summary | Where-Object { $_.Action -in $SccmSkipActions })
     $LockSkipped  = @($Summary | Where-Object { $_.Action -eq 'Skipped (locked by another run)' })
     $AppProblems  = @($Summary | Where-Object { $_.AppAttention -eq $true })
     $WaveStopped  = @($Summary | Where-Object { $_.Action -eq 'Skipped (wave stopped)' })
     $PreFlightBad = if ($DryRun) { @($AccessProblems) } else { @() }   # live: their effects are listed anyway
     $Installed    = @($Summary | Where-Object { $_.Action -like 'Installed*' }).Count
-    $InstallBad   = @($Summary | Where-Object { $_.Action -like 'Install FAILED*' -or $_.Action -like 'Install not applicable*' -or $_.Action -like 'Install still running*' })
+    $InstallBad   = @($Summary | Where-Object { $_.Action -match $InstallBadPattern })
     $Errors       = @($Summary | Where-Object { $_.Action -eq 'Error' }).Count
     $NotReached   = @($Summary | Where-Object { $_.Action -eq 'Not reached' }).Count
     $StillPending = @($Summary | Where-Object { $_.StillNeedsReboot -eq 'True' }).Count

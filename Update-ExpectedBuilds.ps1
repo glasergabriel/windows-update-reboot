@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Update-ExpectedBuilds.ps1 - version 1.7.0
+# Update-ExpectedBuilds.ps1 - version 1.7.1
 
 <#
 .SYNOPSIS
@@ -181,6 +181,7 @@ function Get-RemoteBuild {
     }
 }
 
+$ScopeCache = @{}   # namespace -> connected scope: one connection per run, not per query
 function Invoke-Wql {
     param([string]$Namespace, [string]$Query)
     # The SMS Provider returns localized properties (LocalizedDisplayName) in the
@@ -188,8 +189,12 @@ function Invoke-Wql {
     # locale. Without it a server with Hebrew regional settings gets Hebrew
     # titles. Get-WmiObject cannot pass a context, so use the .NET searcher.
     # MS\409 = English (United States).
-    $Scope = New-Object Management.ManagementScope("\\$SiteServer\$Namespace")
-    $Scope.Connect()
+    $Scope = $ScopeCache[$Namespace]
+    if (-not $Scope) {
+        $Scope = New-Object Management.ManagementScope("\\$SiteServer\$Namespace")
+        $Scope.Connect()
+        $ScopeCache[$Namespace] = $Scope
+    }
     $Context = New-Object Management.ManagementNamedValueCollection
     $Context.Add('LocaleID', 'MS\409')
     $Options = New-Object Management.EnumerationOptions
@@ -224,7 +229,7 @@ function Get-UpdateFiles {
                 if ($Here.Count -eq $Names.Count) { foreach ($H in $Here) { $Paths.Add($H) }; $Found = $true; break }
                 $Notes.Add("package $($P.PackageID): $Dir has $($Here.Count) of $($Names.Count) file(s) (no access, or not downloaded)")
             }
-            if (-not $Found -and $Packages.Count -gt 0 -and $Notes.Count -eq 0) { $Notes.Add('no package source path readable') }
+            if (-not $Found -and $Notes.Count -eq 0) { $Notes.Add('no package source path readable') }
         }
     } catch {
         $Notes.Add("SCCM content query failed: $($_.Exception.Message)")

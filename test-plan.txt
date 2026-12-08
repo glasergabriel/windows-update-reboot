@@ -1,5 +1,5 @@
 ==============================================================================
- TEST PLAN - Staged-Reboot 2.16.0 / Update-ExpectedBuilds 1.7.0
+ TEST PLAN - Staged-Reboot 2.16.1 / Update-ExpectedBuilds 1.7.1
  What to test on the real servers, in this order, with examples.
 ==============================================================================
 How to use it
@@ -63,7 +63,7 @@ A0. Get all files from GitHub (every time before testing)
 A1. The right versions are in place
   DO      Select-String -Path C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Pattern '^\$ScriptVersion'
           Select-String -Path C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -Pattern '- version'
-  EXPECT  $ScriptVersion = '2.16.0'  and  version 1.7.0
+  EXPECT  $ScriptVersion = '2.16.1'  and  version 1.7.1
   IF NOT  Run A0 again.
 
 A2. The local settings file
@@ -82,7 +82,7 @@ A2. The local settings file
 A3. The tests pass on this host (no server is touched)
   DO      powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\stage-reboot\tests\Invoke-Tests.ps1
           $LASTEXITCODE
-  EXPECT  "160 passed, 0 failed" and exit code 0 (takes 3-4 min).
+  EXPECT  "165 passed, 0 failed" and exit code 0 (takes 3-4 min).
   IF NOT  Send me the FAIL lines.
 
 A4. Failover Clustering module (only hosts that run SQL_AG waves)
@@ -250,8 +250,8 @@ D4. First live install on ONE non-critical server
           C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\install_test.csv -InstallOnly -Live
           Type INSTALL. It waits up to 90 min (usually 10-40).
           Then read DISM's output on the server:
-            Get-ChildItem \\web-09.corp.example\C$\Windows\Temp\StagedReboot-Install
-            Get-Content \\web-09.corp.example\C$\Windows\Temp\StagedReboot-Install\KB5099999\dism.txt -Tail 20
+            Get-ChildItem \\web-09.corp.example\C$\Windows\StagedReboot-Install
+            Get-Content \\web-09.corp.example\C$\Windows\StagedReboot-Install\KB5099999\dism.txt -Tail 20
   EXPECT  Action "Installed (reboot pending)", the .msu/.cab copy is
           deleted (dism.txt, dism_full.log and install.cmd stay), the server
           is NOT rebooted. dism.txt is often empty on success (DISM /Quiet);

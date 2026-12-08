@@ -125,6 +125,12 @@ $Old = Join-Path $Work 'expected_builds_old.csv'
 $R = Invoke-TestRun 'install-nofiles' $InstallEnv -Extra "-Live -Force -InstallOnly -ExpectedBuildsPath '$Old'"
 Assert-That ($R.Code -ne 0 -and $R.Console -match 'Update-ExpectedBuilds' -and $R.Console -notmatch 'TEST: INSTALL') 'stops before any change and names Update-ExpectedBuilds.ps1' "exit $($R.Code)"
 
+Write-Host '=== -InstallOnly with a kb that is not KB + digits'
+$BadKb = Join-Path $Work 'expected_builds_badkb.csv'
+@('os,build,kb,released,files', "Windows Server 2025,26100.40000,KB1&calc,2026-12-08,`"$Msu`"") | Set-Content -LiteralPath $BadKb -Encoding Ascii
+$R = Invoke-TestRun 'install-badkb' $InstallEnv -Extra "-Live -Force -InstallOnly -ExpectedBuildsPath '$BadKb'"
+Assert-That ($R.Code -ne 0 -and $R.Console -match 'is not like KB5012345' -and $R.Console -notmatch 'TEST: INSTALL') 'stops before any change' "exit $($R.Code)"
+
 # F5 wave + app check: web-01, web-02 in one F5_Drain wave, app-01 after it
 $F5Csv = Join-Path $Work 'f5_waves.csv'
 @('servername,wave,checkurl', 'web-01,Wave1_F5_Drain,', 'web-02,Wave1_F5_Drain,', 'app-01,Wave2_App,http://app-01/health') | Set-Content -LiteralPath $F5Csv -Encoding Ascii

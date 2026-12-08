@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Update-FromGitHub.ps1 - version 1.1.0
+# Update-FromGitHub.ps1 - version 1.1.1
 <#
 .SYNOPSIS
     Downloads every file of the Staged-Reboot repository from GitHub into
@@ -231,15 +231,15 @@ try {
         $Exists = Test-Path -LiteralPath $Dest
         if ($Exists -and $Rel -like '*.example.*') { $Kept.Add($Rel); continue }   # your edited example file stays
         if ($Exists -and (Get-FileHash -LiteralPath $Dest).Hash -eq (Get-FileHash -LiteralPath $F.FullName).Hash) { continue }
-        if ($Preview) { if ($Exists) { $Changed.Add($Rel) } else { $Added.Add($Rel) }; continue }
+        if ($Exists) { $Changed.Add($Rel) } else { $Added.Add($Rel) }
+        if ($Preview) { continue }
         $DestDir = Split-Path -Path $Dest -Parent
         if (-not (Test-Path -LiteralPath $DestDir)) { $null = New-Item -ItemType Directory -Path $DestDir -Force }
         if ($Exists) {
             $B = Join-Path $Backup $Rel
             $null = New-Item -ItemType Directory -Path (Split-Path -Path $B -Parent) -Force
             Copy-Item -LiteralPath $Dest -Destination $B -Force
-            $Changed.Add($Rel)
-        } else { $Added.Add($Rel) }
+        }
         Copy-Item -LiteralPath $F.FullName -Destination $Dest -Force
     }
 
