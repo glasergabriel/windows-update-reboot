@@ -1,0 +1,294 @@
+==============================================================================
+ TEST PLAN - Staged-Reboot 2.15.0 / Update-ExpectedBuilds 1.7.0
+ What to test on the real servers, in this order, with examples.
+==============================================================================
+How to use it
+  * Do the parts in order: A once per admin host, then B-C the day before a
+    run, D-G when you get to them.
+  * Every test says: DO (the command), EXPECT (what a pass looks like) and
+    IF NOT (what to check, or what to send).
+  * The examples use placeholders: web-01, sql-01, SERVER.FQDN,
+    <sccm server>, corp.example, KB5099999. Use your real names.
+  * After any test, $LASTEXITCODE shows the exit code of the last run:
+      0 = SUCCESS, 1 = stopped before any change, 2 = fatal error,
+      3 = ATTENTION REQUIRED (the summary says why).
+  * What to send back: the debug mail (-Debug), or the file
+    <OutputDir>\StagedReboot_..._debug_bundle.zip. Both are sanitized. Never
+    send the LOCAL_ONLY_real_names folder.
+
+
+------------------------------------------------------------------------------
+A. ADMIN HOST SETUP (once per admin host, about 15 min)
+------------------------------------------------------------------------------
+A1. The right versions are in place
+  DO      Select-String -Path C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Pattern '^\$ScriptVersion'
+          Select-String -Path C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -Pattern '- version'
+  EXPECT  $ScriptVersion = '2.15.0'  and  version 1.7.0
+  IF NOT  Copy these from the repository to C:\Scripts\stage-reboot:
+          Staged-Reboot.ps1, Update-ExpectedBuilds.ps1,
+          Install-StagedRebootTask.ps1, readme.txt, todo.txt, test-plan.txt,
+          Staged-Reboot.settings.example.psd1 and the tests folder.
+
+A2. The local settings file
+  DO      Copy-Item C:\Scripts\stage-reboot\Staged-Reboot.settings.example.psd1 C:\Scripts\stage-reboot\Staged-Reboot.settings.psd1
+          notepad C:\Scripts\stage-reboot\Staged-Reboot.settings.psd1
+          Fill in, for example:
+            DomainSuffix   = '.corp.example'
+            MailSmtpServer = 'relay.corp.example'
+            MailFrom       = 'staged-reboot@corp.example'
+            MailTo         = 'you@example.com'
+          Then check that it loads:
+            Import-PowerShellDataFile C:\Scripts\stage-reboot\Staged-Reboot.settings.psd1
+  EXPECT  The four keys with your values, no error.
+  IF NOT  A syntax error names the line: every value needs quotes.
+
+A3. The tests pass on this host (no server is touched)
+  DO      powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\stage-reboot\tests\Invoke-Tests.ps1
+          $LASTEXITCODE
+  EXPECT  "104 passed, 0 failed" and exit code 0 (takes about 1 min).
+  IF NOT  Send me the FAIL lines.
+
+A4. Failover Clustering module (only hosts that run SQL_AG waves)
+  DO      Get-Module -ListAvailable FailoverClusters
+  EXPECT  One line with FailoverClusters.
+  IF NOT  Install-WindowsFeature RSAT-Clustering-PowerShell     (Windows Server)
+          Add-WindowsCapability -Online -Name Rsat.FailoverCluster.Management.Tools~~~~0.0.1.0   (Windows 10/11)
+
+
+------------------------------------------------------------------------------
+B. BY-HAND CHECKS FOR THE KNOWN PROBLEMS (before the dry run)
+------------------------------------------------------------------------------
+B1. SQL port from the admin host (open problem in todo.txt section 3)
+  DO      Test-NetConnection sql-01.corp.example -Port 1433
+          Or all SQL_AG nodes of a CSV at once:
+            Import-Csv C:\Scripts\stage-reboot\msite_waves.csv | Where-Object { $_.wave -like '*SQL_AG*' } |
+              ForEach-Object { Test-NetConnection "$($_.servername).corp.example" -Port 1433 -WarningAction SilentlyContinue } |
+              Format-Table ComputerName, TcpTestSucceeded
+  EXPECT  TcpTestSucceeded True for every node.
+  IF NOT  Firewall between the admin host and SQL, or SQL on another port.
+          Another port: put it in the CSV column sqlinstance, e.g.
+            sql-01,Wave3_SQL_AG,sql-01.corp.example,14330
+
+B2. The SQL account (only if you use -SqlCredential / -SqlCredentialFile)
+  DO      net use \\sql-01.corp.example\IPC$ /user:DOMAIN\sqluser *
+          net use \\sql-01.corp.example\IPC$ /delete
+  EXPECT  "The command completed successfully."
+  IF NOT  Error 1326 = wrong name/password, or that domain is not trusted
+          from here. One try = one bad-password count: do not repeat it.
+
+B3. The Windows 11 client is out of mdev_waves.csv (todo.txt section 2)
+  DO      Run the command block in todo.txt section 2 (it removes exactly
+          one line and keeps mdev_waves.csv.bak).
+  EXPECT  "Removed <name>".
+
+
+------------------------------------------------------------------------------
+C. DRY RUNS = PRE-FLIGHT (the day before each live run, changes nothing)
+------------------------------------------------------------------------------
+C1. msite dry run, with the debug mail
+  DO      C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Debug
+          $LASTEXITCODE
+  EXPECT  * The PLAN shows every wave in the right order with its servers.
+          * "Access from this host: N of N server(s) without a blocker".
+          * No line starting with "!! Pre-flight".
+          * Exit code 0. (3 is fine only if every "!!" line is something
+            you already know, e.g. a build BEHIND.)
+          * The mail arrives with run.log, events.jsonl, summary_report.csv,
+            summary_report.html and sanitizer_check.txt as attachments.
+  IF NOT  "!! Pre-flight <server>: SMB (TCP 445) not reachable" -> firewall
+            or the server is down.
+          "... SQL port TCP 1433 not reachable" -> see B1.
+          "... pending reboot not readable" -> Remote Registry, WinRM and
+            WMI all fail on it (todo.txt section 1).
+          "... F5 health file not found" -> wrong -F5HealthRelPath, or the
+            server is not really behind the F5.
+          "... app check already fails" -> see E.
+          No mail: the console says why ("mail NOT sent - ..."): relay,
+            MailFrom/MailTo, or the leak check was not CLEAN.
+
+C2. mdev dry run - the same as C1 with mdev_waves.csv
+  EXPECT  Additionally: 0 "Skipped (reboot state unknown)", no Windows 11
+          / NO BASELINE line (B3).
+
+C3. Look at the new report columns
+  DO      $Run = Get-ChildItem C:\Scripts\stage-reboot -Directory -Filter 'StagedReboot_*' | Sort-Object LastWriteTime | Select-Object -Last 1
+          Import-Csv "$($Run.FullName)\LOCAL_ONLY_real_names\Reboot_Summary_Report.csv" |
+            Format-Table Server, Wave, Access, SccmBefore, AppBefore -AutoSize -Wrap
+  EXPECT  Access like "SMB ok, RPC ok, WinRM ok, build via Registry".
+          SccmBefore "SCCM: no missing updates" on patched servers.
+          AppBefore "OK: W3SVC Running" on the F5 servers.
+
+C4. The run lock (harmless, during any LIVE run later)
+  DO      While a live run is running, start a DRY run of the same CSV in a
+          second window.
+  EXPECT  The dry run shows "Run lock: ... - this server will be SKIPPED"
+          for the servers of the live run, and changes nothing.
+          After the live run: no marker left:
+            Test-Path \\web-01.corp.example\C$\ProgramData\Staged-Reboot\run.lock   -> False
+
+
+------------------------------------------------------------------------------
+D. UPDATE FILES FROM SCCM + -InstallOnly (servers SCCM does not patch)
+------------------------------------------------------------------------------
+D1. Update-ExpectedBuilds finds the update files (writes nothing)
+  DO      C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server> -NoWrite -Verbose
+  EXPECT  Per Windows version a line like
+            Windows Server 2022: KB5099999 - 1 file(s) for -InstallOnly: windows10.0-kb5099999-x64.msu
+          and with -Verbose the full path under the package source share.
+  IF NOT  A yellow line says why: "in no deployment package", "has 0 of 1
+          file(s) (no access, or not downloaded)", "SCCM content query
+          failed". Send me that output - the folder layout
+          <package source>\<ContentUniqueID>\<file> is not verified yet.
+
+D2. Write the file and look at it
+  DO      C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server>
+          Import-Csv C:\Scripts\stage-reboot\expected_builds.csv | Format-Table os, build, kb, @{ n = 'files'; e = { @($_.files -split '\|' | Where-Object { $_ }).Count } }
+  EXPECT  Every server version with a build, a KB and 1 or more files.
+
+D3. -InstallOnly dry run
+  DO      C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -InstallOnly
+  EXPECT  "DryRun (would install)" ONLY on servers that are behind AND have
+          no SCCM client or SCCM state Error. All others say why not, e.g.
+          "Install skipped (SCCM client patches it)", "Install not needed
+          (build OK)".
+  IF NOT  A server you expected is missing: its Action says the reason.
+
+D4. First live install on ONE non-critical server
+  DO      Make a CSV with only that server:
+            Set-Content C:\Scripts\stage-reboot\install_test.csv -Value 'servername,wave','web-09,Wave1_Test' -Encoding Ascii
+          C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\install_test.csv -InstallOnly -Live
+          Type INSTALL. It waits up to 90 min (usually 10-40).
+          Then read DISM's output on the server:
+            Get-ChildItem \\web-09.corp.example\C$\Windows\Temp\StagedReboot-Install
+            Get-Content \\web-09.corp.example\C$\Windows\Temp\StagedReboot-Install\KB5099999\dism.txt -Tail 20
+  EXPECT  Action "Installed (reboot pending)", the .msu/.cab copy is
+          deleted (dism.txt, dism_full.log and install.cmd stay), the server
+          is NOT rebooted. dism.txt is often empty on success (DISM /Quiet);
+          dism_full.log has the details.
+  IF NOT  "Install FAILED (not started)" + Error column: copy, free space,
+            or starting DISM over WMI/WinRM failed - send me the bundle.
+          "Install FAILED (0x800F0823 ...)": install the servicing stack
+            update first.
+          "Install not applicable (0x800F081E ...)": wrong file for that
+            Windows version, or already newer.
+
+D5. Reboot it with the normal run
+  DO      C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\install_test.csv -Live
+  EXPECT  Status Rebooted, BuildCheck OK, exit code 0.
+
+
+------------------------------------------------------------------------------
+E. APP CHECK (services / URL after the reboot)
+------------------------------------------------------------------------------
+E1. Find the right service names and URL by hand first
+  DO      Get-Service -ComputerName web-01.corp.example -Name W3SVC, MyAppSvc
+          Invoke-WebRequest http://web-01.corp.example/health -UseBasicParsing -UseDefaultCredentials | Select-Object StatusCode
+  EXPECT  Status Running; StatusCode 200. (A 401/403 makes
+          Invoke-WebRequest show an error, but the script counts it as up.)
+
+E2. Put them in the waves CSV (optional columns, any order)
+  EXAMPLE servername,wave,sqlinstance,services,checkurl
+          app-01,Wave1_App,,MyAppSvc,
+          web-01,Wave2_F5_Drain,,,http://web-01.corp.example/health
+          web-02,Wave2_F5_Drain,,W3SVC|MyAppSvc,http://web-02.corp.example/health
+          file-01,Wave4_Infra,,none,
+          (F5 servers check W3SVC by themselves when "services" is empty;
+          "none" turns the service check off.)
+
+E3. Dry run shows the check
+  DO      The dry run of C1 with the new CSV.
+  EXPECT  "[DRY-RUN][App][web-01] Would wait up to 10 min after the reboot
+          for: W3SVC (if installed), URL http://..." and AppBefore "OK: ..."
+          in the report (C3).
+  IF NOT  AppBefore "FAILED: MyAppSvc not installed" -> typo in the name.
+          "FAILED: URL: ..." -> the URL does not answer from the admin host.
+
+E4. First live F5 wave (non-critical pool, someone watching the F5)
+  DO      A CSV with one F5_Drain wave of 2 nodes, -Live.
+  EXPECT  Per node: "[F5 DRAIN] health.txt renamed", reboot confirmed,
+          "[App][web-01] OK: W3SVC Running, URL 200", "health.txt restored",
+          then the next node. At the end F5State InPool for both.
+  IF NOT  "[App] App check FAILED ... NOT returned to the F5 pool": the node
+          stays out, the second node is "Skipped (wave stopped)". Fix the
+          app, then put it back by hand:
+            Rename-Item \\web-01.corp.example\C$\inetpub\wwwroot\health.txt.bak -NewName health.txt
+
+
+------------------------------------------------------------------------------
+F. FIRST LIVE REBOOTS (small first, someone watching)
+------------------------------------------------------------------------------
+F1. Two non-critical servers in one normal wave
+  DO      Set-Content C:\Scripts\stage-reboot\live_test.csv -Value 'servername,wave','app-08,Wave1_Test','app-09,Wave1_Test' -Encoding Ascii
+          C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\live_test.csv -Live -RebootAll -Debug
+          Type REBOOT.
+  EXPECT  Both "Reboot confirmed", Status Rebooted, exit code 0, the mail,
+          no run.lock left on them (C4).
+
+F2. F5 wave live - see E4.
+
+F3. SQL_AG wave live (only after B1 is fixed, in a maintenance window)
+  DO      A CSV with the nodes of ONE cluster in one SQL_AG wave, -Live.
+  EXPECT  Per node: health gate OK, AG failover to the other node, cluster
+          node paused, reboot confirmed, node resumed, the AGs HEALTHY again,
+          then the next node. Exit code 0.
+          Afterwards, on the cluster:
+            Get-ClusterNode -Cluster sql-01.corp.example     -> all Up
+          The primaries stay where they moved (no failback) - move them
+          back by hand if you want (readme section 12).
+  IF NOT  The run stops touching SQL nodes after an error and says why;
+          readme section 12 has the recovery steps.
+
+F4. The full monthly run
+  DO      C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server>
+          C:\Scripts\stage-reboot\Staged-Reboot.ps1 -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -Live -Debug
+  EXPECT  Exit code 0, every server "Latest build installed (OK)".
+          SCCM busy on a server: "Deferred (SCCM busy)", rebooted after the
+          last wave (or skipped after 30 min).
+
+
+------------------------------------------------------------------------------
+G. gMSA + SCHEDULED TASK (readme section 6a)
+------------------------------------------------------------------------------
+G1. KDS root key
+  DO      Get-KdsRootKey
+  EXPECT  At least one key, EffectiveTime more than 10 h ago.
+  IF NOT  A domain admin runs: Add-KdsRootKey -EffectiveImmediately
+          (then wait about 10 h).
+
+G2. Create the gMSA and a DRY-RUN task (see what it would do first)
+  DO      C:\Scripts\stage-reboot\Install-StagedRebootTask.ps1 -GmsaName gmsa-reboot -CreateGmsa -TaskName 'Staged-Reboot msite DRY' -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -ScriptArguments '-Force -Debug' -WhatIf
+          Then the same without -WhatIf.
+  EXPECT  No error, the task registered, and the list of rights still
+          needed (admin group on the servers, SQL logins).
+
+G3. Run the task (dry run)
+  DO      Start-ScheduledTask -TaskName 'Staged-Reboot msite DRY'
+          Get-ChildItem C:\Scripts\stage-reboot\task_*.log | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Wait
+          (Get-ScheduledTaskInfo -TaskName 'Staged-Reboot msite DRY').LastTaskResult
+  EXPECT  The same result as C1, now as the gMSA; LastTaskResult 0.
+  IF NOT  Access denied on the servers -> the gMSA is not in the admin
+          group yet. SQL errors -> the SQL logins/GRANTs for
+          DOMAIN\gmsa-reboot$ are missing.
+
+G4. Only after G3 is clean: a LIVE task
+  DO      Install-StagedRebootTask.ps1 -GmsaName gmsa-reboot -TaskName 'Staged-Reboot msite LIVE' -CsvPath C:\Scripts\stage-reboot\msite_waves.csv -ScriptArguments '-Live -Force -Debug'
+          (no -CreateGmsa: the account exists now)
+
+
+------------------------------------------------------------------------------
+RESULTS (fill in)
+------------------------------------------------------------------------------
+  Test   Date        Admin host   Result / exit code   Notes
+  A1-A4
+  B1
+  B2
+  C1
+  C2
+  D1
+  D3
+  D4
+  E3
+  E4
+  F1
+  F3
+  G3

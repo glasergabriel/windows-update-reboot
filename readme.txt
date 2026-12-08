@@ -84,6 +84,8 @@ reboots every server in the CSV.
                              all passed. Unit.Tests.ps1 tests single
                              functions, Run.Tests.ps1 runs the whole script
                              against fake servers (Stubs.ps1).
+  test-plan.txt              What to test on the real servers, in order,
+                             with example commands.
   readme.txt                 This file.
 
 Full built-in help:
