@@ -45,7 +45,7 @@ A2. The local settings file
 A3. The tests pass on this host (no server is touched)
   DO      powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\stage-reboot\tests\Invoke-Tests.ps1
           $LASTEXITCODE
-  EXPECT  "107 passed, 0 failed" and exit code 0 (takes 1-2 min).
+  EXPECT  "108 passed, 0 failed" and exit code 0 (takes 1-2 min).
   IF NOT  Send me the FAIL lines.
 
 A4. Failover Clustering module (only hosts that run SQL_AG waves)
@@ -308,7 +308,7 @@ RESULTS (fill in)
 ------------------------------------------------------------------------------
   Test   Date        Admin host   Result / exit code   Notes
   A1-A4
-  A3     2026-12-08  admin host   104 passed (2.15.0)  Rerun with 2.15.2: 107
+  A3     2026-12-08  admin host   104 passed (2.15.0)  Rerun with 2.15.2: 108
   B1
   B2
   B4

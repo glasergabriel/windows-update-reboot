@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.15.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.15.2   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS

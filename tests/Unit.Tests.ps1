@@ -20,6 +20,12 @@ $UncRegex = New-Object regex '\\\\([A-Za-z0-9][A-Za-z0-9.-]*)'
 $FqdnRegex = New-Object regex ('(?i)(?<![A-Za-z0-9_.-])[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*\.' + [regex]::Escape($DomainCore) + '(?![A-Za-z0-9-])')
 $DomainRegex = New-Object regex ('(?i)' + [regex]::Escape($DomainCore))
 
+Write-Host '=== Version'
+$Src = [System.IO.File]::ReadAllText($ScriptUnderTest)
+$Head = [regex]::Match($Src, '^# Staged-Reboot\.ps1 - version (\S+)').Groups[1].Value
+$Var  = [regex]::Match($Src, "(?m)^\`$ScriptVersion = '([^']+)'").Groups[1].Value
+Assert-That ($Head -and $Head -eq $Var) 'header comment version = $ScriptVersion' "header '$Head', variable '$Var'"
+
 Write-Host '=== Sanitizer'
 $null = Register-HostAlias -Name 'gen-dev-azuredevops01.corp.example'
 $null = Register-HostAlias -Name 'gen-mdev-replica01.corp.example'
