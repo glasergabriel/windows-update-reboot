@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Update-FromGitHub.ps1 - version 1.0.0
+# Update-FromGitHub.ps1 - version 1.0.1
 <#
 .SYNOPSIS
     Downloads every file of the Staged-Reboot repository from GitHub into
@@ -82,12 +82,21 @@ try {
     # The temporary download folder is made even with -WhatIf (only the target is protected)
     $null = New-Item -ItemType Directory -Path $Temp -Force
     $Zip = Join-Path $Temp 'repo.zip'
-    Write-Host "Downloading $Url ..."
-    $Web = @{ Uri = $Url; OutFile = $Zip; UseBasicParsing = $true }
+    $Web = @{ UseBasicParsing = $true }
     $Proxy = [System.Net.WebRequest]::GetSystemWebProxy()
     $ProxyUri = $Proxy.GetProxy([Uri]$Url)
     if ($ProxyUri -and $ProxyUri.AbsoluteUri -ne ([Uri]$Url).AbsoluteUri) { $Web.Proxy = $ProxyUri; $Web.ProxyUseDefaultCredentials = $true }
-    try { Invoke-WebRequest @Web }
+    # The zip of a branch name is cached by GitHub for some minutes after a
+    # push: ask for the newest commit first and download exactly that one.
+    try {
+        $Commit = Invoke-RestMethod @Web -Uri "https://api.github.com/repos/$Repository/commits/$Branch" -Headers @{ 'User-Agent' = 'Update-FromGitHub' }
+        $Url = "https://github.com/$Repository/archive/$($Commit.sha).zip"
+        Write-Host "Newest commit on ${Branch}: $($Commit.sha.Substring(0, 7)) ($($Commit.commit.committer.date)) - $(($Commit.commit.message -split "`n")[0])"
+    } catch {
+        Write-Host "Could not read the newest commit ($($_.Exception.Message)) - downloading '$Branch' as it is (may be a few minutes old)." -ForegroundColor Yellow
+    }
+    Write-Host "Downloading $Url ..."
+    try { Invoke-WebRequest @Web -Uri $Url -OutFile $Zip }
     catch { throw "Download failed: $($_.Exception.Message). Can this host open https://github.com in a browser? A proxy that needs a login is used with your Windows account." }
     Write-Host ("  {0:N0} KB" -f ((Get-Item -LiteralPath $Zip).Length / 1KB))
 
