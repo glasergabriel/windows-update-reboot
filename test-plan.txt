@@ -1,5 +1,5 @@
 ==============================================================================
- TEST PLAN - Staged-Reboot 2.18.0 / Update-ExpectedBuilds 1.7.1
+ TEST PLAN - Staged-Reboot 2.18.0 / Update-ExpectedBuilds 1.8.0
  What to test on the real servers, in this order, with examples.
 ==============================================================================
 How to use it
@@ -63,7 +63,7 @@ A0. Get all files from GitHub (every time before testing)
 A1. The right versions are in place
   DO      Select-String -Path C:\Scripts\stage-reboot\Staged-Reboot.ps1 -Pattern '^\$ScriptVersion'
           Select-String -Path C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -Pattern '- version'
-  EXPECT  $ScriptVersion = '2.18.0'  and  version 1.7.1
+  EXPECT  $ScriptVersion = '2.18.0'  and  version 1.8.0
   IF NOT  Run A0 again.
 
 A2. The local settings file
@@ -71,18 +71,19 @@ A2. The local settings file
           notepad C:\Scripts\stage-reboot\Staged-Reboot.settings.psd1
           Fill in, for example:
             DomainSuffix   = '.corp.example'
+            SiteServer     = 'sccm01'
             MailSmtpServer = 'relay.corp.example'
             MailFrom       = 'staged-reboot@corp.example'
             MailTo         = 'you@example.com'
           Then check that it loads:
             Import-PowerShellDataFile C:\Scripts\stage-reboot\Staged-Reboot.settings.psd1
-  EXPECT  The four keys with your values, no error.
+  EXPECT  The five keys with your values, no error.
   IF NOT  A syntax error names the line: every value needs quotes.
 
 A3. The tests pass on this host (no server is touched)
   DO      powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\stage-reboot\tests\Invoke-Tests.ps1
           $LASTEXITCODE
-  EXPECT  "180 passed, 0 failed" and exit code 0 (takes 3-4 min).
+  EXPECT  "183 passed, 0 failed" and exit code 0 (takes 3-4 min).
   IF NOT  Send me the FAIL lines.
 
 A4. Failover Clustering module (only hosts that run SQL_AG waves)
@@ -220,7 +221,8 @@ C4. The run lock (harmless, during any LIVE run later)
 D. UPDATE FILES FROM SCCM + -InstallOnly (servers SCCM does not patch)
 ------------------------------------------------------------------------------
 D1. Update-ExpectedBuilds finds the update files (writes nothing)
-  DO      C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server> -NoWrite -Verbose
+  DO      C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -NoWrite -Verbose
+          (SiteServer from the settings file, A2; or add -SiteServer <sccm server>)
   EXPECT  Per Windows version a line like
             Windows Server 2022: KB5099999 - 1 file(s) for -InstallOnly: windows10.0-kb5099999-x64.msu
           and with -Verbose the full path under the package source share.

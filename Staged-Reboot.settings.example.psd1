@@ -3,6 +3,7 @@
 # must never be committed (public repository).
 @{
     DomainSuffix   = '.corp.example'    # AD DNS domain of the servers; leading dot optional; -DomainSuffix overrides it
+    SiteServer     = 'sccm01'           # SCCM server with the SMS Provider (Update-ExpectedBuilds.ps1, Invoke-TestPlan.ps1 D1); -SiteServer overrides it
 
     # -Debug: mail the debug bundle files at the end of the run (only when the
     # leak check is CLEAN). Leave these out if you do not use -Debug.

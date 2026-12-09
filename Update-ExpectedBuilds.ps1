@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Update-ExpectedBuilds.ps1 - version 1.7.1
+# Update-ExpectedBuilds.ps1 - version 1.8.0
 
 <#
 .SYNOPSIS
@@ -42,6 +42,8 @@
 
 .PARAMETER SiteServer
     SCCM server that hosts the SMS Provider (usually the primary site server).
+    When left out: SiteServer from Staged-Reboot.settings.psd1 next to this
+    script.
 
 .PARAMETER SiteCode
     Three-character site code. Found automatically when left out.
@@ -70,6 +72,10 @@
     Shows what would be written.
 
 .EXAMPLE
+    .\Update-ExpectedBuilds.ps1 -NoWrite
+    The same, with SiteServer from Staged-Reboot.settings.psd1.
+
+.EXAMPLE
     .\Update-ExpectedBuilds.ps1 -SiteServer sccm01
     Writes C:\Scripts\stage-reboot\expected_builds.csv
 
@@ -91,8 +97,7 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$SiteServer,
+    [string]$SiteServer,   # default: SiteServer in Staged-Reboot.settings.psd1
 
     [ValidatePattern('^[A-Za-z0-9]{3}$')]
     [string]$SiteCode,
@@ -239,6 +244,20 @@ function Get-UpdateFiles {
 
 # Dot-sourced (for testing the functions): stop here.
 if ($MyInvocation.InvocationName -eq '.') { return }
+
+# No -SiteServer: take it from the local settings file (not in git)
+if (-not $SiteServer) {
+    $SettingsPath = Join-Path $PSScriptRoot 'Staged-Reboot.settings.psd1'
+    if (Test-Path -LiteralPath $SettingsPath -PathType Leaf) {
+        try { $SiteServer = [string](Import-PowerShellDataFile -LiteralPath $SettingsPath -ErrorAction Stop).SiteServer }
+        catch { Write-Host "ERROR: settings file $SettingsPath could not be read: $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
+    }
+    if (-not $SiteServer) {
+        Write-Host "ERROR: no SCCM site server - give -SiteServer, or add SiteServer = '<sccm server>' to $SettingsPath" -ForegroundColor Red
+        exit 2
+    }
+    Write-Host "SCCM site server from the settings file: $SiteServer"
+}
 
 # ---------------------------------------------------------------------------
 # 1. Connect to SCCM and get the deployed cumulative updates

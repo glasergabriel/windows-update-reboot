@@ -320,3 +320,15 @@ $Real = foreach ($N in $Steps.Keys) { try { $null = Get-ServerCheck $N 'Status';
 $UsedPool = @($Logged | Where-Object { $_ -like '*in parallel*' }).Count -eq 1
 Stop-ServerChecks
 Assert-That ($UsedPool -and @($Real | Where-Object { $_ -like 'Port 445 unreachable*' }).Count -eq 2) 'real Get-ServerStatus runs in a worker (all functions and settings there)' (($Real -join ' | ') + ' | ' + ($Logged -join ' | '))
+
+Write-Host '=== Update-ExpectedBuilds: SiteServer from the settings file'
+$UebDir = New-TestDir 'ueb'
+Copy-Item -LiteralPath (Join-Path (Split-Path $ScriptUnderTest) 'Update-ExpectedBuilds.ps1') -Destination $UebDir
+$Ueb = Join-Path $UebDir 'Update-ExpectedBuilds.ps1'
+$Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Ueb -NoWrite -OutputPath (Join-Path $UebDir 'x.csv') 2>&1 | Out-String); $Code = $LASTEXITCODE
+Assert-That ($Code -eq 2 -and $Out -match 'no SCCM site server') 'no -SiteServer and no settings file: exit 2, says what to add' "exit $Code"
+"@{ SiteServer = 'no-such-host.invalid' }" | Set-Content -LiteralPath (Join-Path $UebDir 'Staged-Reboot.settings.psd1') -Encoding Ascii
+$Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Ueb -NoWrite -OutputPath (Join-Path $UebDir 'x.csv') 2>&1 | Out-String); $Code = $LASTEXITCODE
+Assert-That ($Out -match 'from the settings file: no-such-host\.invalid' -and $Code -eq 2) 'SiteServer from the settings file is used' "exit $Code"
+$Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Ueb -SiteServer 'other-host.invalid' -NoWrite -OutputPath (Join-Path $UebDir 'x.csv') 2>&1 | Out-String)
+Assert-That ($Out -notmatch 'from the settings file') '-SiteServer wins over the settings file'

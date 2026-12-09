@@ -718,6 +718,10 @@ The build is compared with a baseline for that Windows version:
       C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server> -NoWrite
       C:\Scripts\stage-reboot\Update-ExpectedBuilds.ps1 -SiteServer <sccm server>
 
+    With SiteServer = '<sccm server>' in Staged-Reboot.settings.psd1,
+    -SiteServer can be left out (-SiteServer still wins when given).
+    Invoke-TestPlan.ps1 uses it too for test D1.
+
     Per Windows version it takes the newest DEPLOYED cumulative update in
     SCCM (Preview / Dynamic / .NET skipped), asks SCCM which servers report
     it installed, and reads the real build from 3 of them (-SampleSize)
@@ -1100,6 +1104,9 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  Update-ExpectedBuilds.ps1 1.8.0 / Invoke-TestPlan.ps1 1.1.3: SiteServer
+         can be set once in Staged-Reboot.settings.psd1; -SiteServer is no
+         longer required.
   2.18.0 Stage 1 and Stage 3 read status, SCCM state and event logs of
          10 servers at once (runspace pool, $ParallelChecks in the
          script; 1 = one after another as before). Only reading runs in

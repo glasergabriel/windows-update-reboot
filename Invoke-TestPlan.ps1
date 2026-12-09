@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Invoke-TestPlan.ps1 - version 1.1.2
+# Invoke-TestPlan.ps1 - version 1.1.3
 <#
 .SYNOPSIS
     Runs every test of test-plan.txt that changes NOTHING on a server, in
@@ -38,8 +38,8 @@
     mdev_waves.csv next to this script (those that exist).
 
 .PARAMETER SiteServer
-    SCCM site server for D1 (Update-ExpectedBuilds.ps1 -NoWrite). Without it
-    D1 is skipped.
+    SCCM site server for D1 (Update-ExpectedBuilds.ps1 -NoWrite). Default:
+    SiteServer in Staged-Reboot.settings.psd1. Without either, D1 is skipped.
 
 .PARAMETER OutputDir
     Where the folder of this test run goes. Default: next to this script.
@@ -91,7 +91,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$PlanVersion  = '1.1.1'
+$PlanVersion  = '1.1.3'
 $Here         = $PSScriptRoot
 $MainScript   = Join-Path $Here 'Staged-Reboot.ps1'
 $BuildsScript = Join-Path $Here 'Update-ExpectedBuilds.ps1'
@@ -229,6 +229,10 @@ try {
     $Settings = Import-PowerShellDataFile -LiteralPath $SettingsPath -ErrorAction Stop
     foreach ($K in 'MailSmtpServer', 'MailFrom', 'MailTo') { if ($Settings[$K]) { foreach ($V in @($Settings[$K])) { Add-MaskName $V; Add-MaskName (($V -split '@')[-1]) } } }
     if ($Settings.DomainSuffix) { Add-MaskName $Settings.DomainSuffix }
+    if ($Settings.SiteServer) {
+        Add-MaskName $Settings.SiteServer
+        if (-not $SiteServer) { $SiteServer = [string]$Settings.SiteServer }
+    }
     $NoMailKeys = @('MailSmtpServer', 'MailFrom', 'MailTo' | Where-Object { -not $Settings[$_] })
     $Keys = "keys: $((@($Settings.Keys) | Sort-Object) -join ', ')"
     if (-not $Settings.DomainSuffix) { Add-Result 'A2' 'WARN' "Settings file loads, but no DomainSuffix ($Keys)" }
@@ -443,7 +447,7 @@ Add-Result 'C4' 'SKIP' 'Run lock - by hand during a LIVE run (test-plan.txt C4)'
 # D. UPDATE FILES + -InstallOnly (dry)
 # ------------------------------------------------------------------------------
 Write-Part 'D. UPDATE FILES + -InstallOnly (dry)'
-if (-not $SiteServer) { Add-Result 'D1' 'SKIP' 'No -SiteServer given' }
+if (-not $SiteServer) { Add-Result 'D1' 'SKIP' 'No -SiteServer given and no SiteServer in the settings file' }
 else {
     Write-Host "  D1   ...   Update-ExpectedBuilds -NoWrite" -ForegroundColor Gray
     $U = Invoke-Child "& $(Get-Quoted $BuildsScript) -SiteServer $(Get-Quoted $SiteServer) -NoWrite" 'console_D1_builds.txt'
