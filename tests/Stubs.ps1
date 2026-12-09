@@ -5,6 +5,7 @@
 # come from environment variables (T_*), set by Run.Tests.ps1.
 # ==============================================================================
 $PollIntervalSeconds  = 1
+$ParallelChecks       = 1   # the stubs share test state ($SccmCalls, $FlakyCalls): one server at a time
 $PostCheckWaitMinutes = 1
 $SccmPollSeconds      = 1
 $SccmBusyWaitMinutes  = 0.05

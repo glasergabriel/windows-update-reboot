@@ -260,3 +260,63 @@ Assert-That ($null -eq (Get-RecentFailure $EventLogFailures 'quick')) 'a quick f
 Assert-That ($null -ne (Get-RecentFailure $EventLogFailures 'hung')) 'a hung failure is kept for the run'
 Clear-ServerFailures 'hung'
 Assert-That ($null -eq (Get-RecentFailure $EventLogFailures 'hung') -and $null -eq (Get-RecentFailure $WmiFailures 'hung')) 'reboot by the script clears all failures of the server'
+
+Write-Host '=== Parallel checks'
+. ([scriptblock]::Create((Get-FunctionText 'Start-ServerChecks', 'Get-ServerCheck', 'Stop-ServerChecks')))
+. ([scriptblock]::Create((Get-AssignmentText 'CheckLogFunction')))
+. ([scriptblock]::Create((Get-AssignmentText 'CheckWorker')))
+$CheckJobs = @{}; $CheckSteps = @{}; $CheckPool = $null
+$EventLogFailures = @{}; $WinRmFailures = @{}; $WmiFailures = @{}
+$Logged = New-Object System.Collections.Generic.List[string]
+function Write-Log { param([string]$Message, [string]$Level = 'INFO', [string]$Code = '', $Data = $null, $At = $null) $Logged.Add("$Level $Message") }
+function Test-FakeStatus {
+    param([string]$ComputerName)
+    Write-Log "status $ComputerName" 'DEBUG'
+    Start-Sleep -Milliseconds 1000
+    if ($ComputerName -eq 'bad') { throw 'Port 445 unreachable (timeout 2000 ms)' }
+    [pscustomobject]@{ Name = $ComputerName }
+}
+function Test-FakeSccm { param([string]$Server) Write-Log "sccm $Server" 'DEBUG'; Set-RecentFailure $WmiFailures $Server 'Timed out' -Ms 30000; "sccm ok $Server" }
+$CheckFunctions = @('Test-FakeStatus', 'Test-FakeSccm', 'Set-RecentFailure', 'Get-RecentFailure')
+$CheckVariables = @('FailureRetryMinutes', 'HungFailureMs')
+function Invoke-FakeChecks {
+    $Steps = @{}
+    foreach ($N in 'a', 'b', 'c', 'bad') {
+        $Steps[$N] = @(@{ Name = 'Status'; Command = 'Test-FakeStatus'; Params = @{ ComputerName = $N } }, @{ Name = 'Sccm'; Command = 'Test-FakeSccm'; Params = @{ Server = $N } })
+    }
+    $Logged.Clear(); $WmiFailures.Clear()
+    $Sw = [System.Diagnostics.Stopwatch]::StartNew()
+    Start-ServerChecks $Steps
+    $Out = foreach ($N in 'a', 'b', 'c', 'bad') {
+        try { $I = Get-ServerCheck $N 'Status'; "$($I.Name) $(Get-ServerCheck $N 'Sccm')" } catch { "$N ERR $($_.Exception.Message)" }
+    }
+    Stop-ServerChecks
+    [pscustomobject]@{ Ms = $Sw.ElapsedMilliseconds; Out = ($Out -join '|'); Log = ((@($Logged) | Where-Object { $_ -notlike '*parallel*' }) -join '|') }
+}
+$WantOut = 'a sccm ok a|b sccm ok b|c sccm ok c|bad ERR Port 445 unreachable (timeout 2000 ms)'
+$WantLog = 'DEBUG status a|DEBUG sccm a|DEBUG status b|DEBUG sccm b|DEBUG status c|DEBUG sccm c|DEBUG status bad'
+$ParallelChecks = 4
+$Par = Invoke-FakeChecks
+Assert-That ($Par.Ms -lt 3000) '4 servers x 1 s checked at once' "$($Par.Ms) ms"
+Assert-That ($Par.Out -eq $WantOut) 'results and errors per server, in the order the main loop asks' $Par.Out
+Assert-That ($Par.Log -eq $WantLog) 'log lines written per server, in the main loop order' $Par.Log
+Assert-That ($WmiFailures['a'].Hung -and $WmiFailures['c'].Hung -and -not $WmiFailures.ContainsKey('bad')) 'failure caches of the workers merged back'
+$ParallelChecks = 1
+$Seq = Invoke-FakeChecks
+Assert-That ($Seq.Out -eq $WantOut -and $Seq.Log -eq $WantLog -and $Seq.Ms -ge 4000) 'ParallelChecks 1: same results, one server at a time' "$($Seq.Ms) ms | $($Seq.Out) | $($Seq.Log)"
+
+# The real check functions and settings in a worker (a missing one fails here)
+. ([scriptblock]::Create((Get-AssignmentText 'CheckFunctions')))
+. ([scriptblock]::Create((Get-AssignmentText 'CheckVariables')))
+. ([scriptblock]::Create((Get-FunctionText $CheckFunctions)))
+foreach ($V in 'WinRmOptions', 'WmiOptions', 'HklmHive', 'SccmBusyStates', 'SccmEvalStates', 'LevelRank') { . ([scriptblock]::Create((Get-AssignmentText $V))) }
+$FileMinRank = 0
+$ParallelChecks = 2
+$Steps = @{}
+foreach ($N in 'no-such-host-1.invalid', 'no-such-host-2.invalid') { $Steps[$N] = @(@{ Name = 'Status'; Command = 'Get-ServerStatus'; Params = @{ ComputerName = $N } }) }
+$Logged.Clear()
+Start-ServerChecks $Steps
+$Real = foreach ($N in $Steps.Keys) { try { $null = Get-ServerCheck $N 'Status'; 'no error' } catch { $_.Exception.Message } }
+$UsedPool = @($Logged | Where-Object { $_ -like '*in parallel*' }).Count -eq 1
+Stop-ServerChecks
+Assert-That ($UsedPool -and @($Real | Where-Object { $_ -like 'Port 445 unreachable*' }).Count -eq 2) 'real Get-ServerStatus runs in a worker (all functions and settings there)' (($Real -join ' | ') + ' | ' + ($Logged -join ' | '))

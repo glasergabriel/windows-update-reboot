@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.17.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.18.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -315,7 +315,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.17.0'
+$ScriptVersion = '2.18.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -350,6 +350,7 @@ $DomainCore     = $DomainSuffix.TrimStart('.')
 # Fixed internal settings
 $ShutdownGraceSeconds      = 60        # wait after shutdown before the first poll
 $PollIntervalSeconds       = 15
+$ParallelChecks            = 10        # Stage 1 and Stage 3: servers checked at once (1 = one after another)
 $PostCheckWaitMinutes      = 10        # post-check: max wait for servers rebooted in this run to answer again
 $ClockSkewToleranceMinutes = 5         # allowed clock difference between this host and the targets
 $ShutdownReason            = 'p:2:17'  # Planned / Operating System: Hot fix (Shutdown Event Tracker)
@@ -660,9 +661,10 @@ function Write-Log {
         [string]$Message,
         [ValidateSet('TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR')][string]$Level = 'INFO',
         [string]$Code = '',
-        $Data = $null
+        $Data = $null,
+        $At = $null   # time the line was logged (a parallel check, written later)
     )
-    $Now  = Get-Date
+    $Now  = if ($At) { [datetime]$At } else { Get-Date }
     $Rank = $LevelRank[$Level]
     if ($Rank -ge 2) {
         # Console: HH:mm:ss, WARN/ERROR tagged and colored, stage headers set apart
@@ -678,7 +680,7 @@ function Write-Log {
     }
     if ($Rank -lt $FileMinRank) { return }
     try {
-        $T         = $RunWatch.Elapsed.TotalSeconds
+        $T         = $RunWatch.Elapsed.TotalSeconds - ((Get-Date) - $Now).TotalSeconds
         $Where     = (@($Ctx.Stage, $Ctx.Wave, $Ctx.Server) | Where-Object { $_ }) -join '/'
         $SafeMsg   = Protect-Text $Message
         $SafeWhere = Protect-Text $Where
@@ -2518,6 +2520,139 @@ function Get-SccmUpdateState {
 }
 
 # ------------------------------------------------------------------------------
+# Parallel checks (Stage 1 and Stage 3). The status, SCCM and event log reads
+# of all servers run at once in a runspace pool, $ParallelChecks at a time.
+# A worker only READS. Its log lines are kept, and the main loop writes them
+# when it reaches that server (Get-ServerCheck): the debug log stays grouped
+# per server, in the same order as before, with the time the worker logged
+# each line. All decisions stay in the main loop. If the pool cannot start,
+# or a worker fails, the step runs in the main loop as before.
+# ------------------------------------------------------------------------------
+$CheckFunctions = @(
+    'Close-RemoteSystemLog', 'Connect-TcpAny', 'ConvertTo-RemoteState', 'ConvertTo-SccmState', 'Format-Flag',
+    'Format-Time', 'Format-Uptime', 'Get-ErrorDetail', 'Get-InnermostMessage', 'Get-PendingRebootState',
+    'Get-RecentFailure', 'Get-RemoteBootTime', 'Get-RemoteOsInfo', 'Get-RemoteRebootEvents', 'Get-SccmUpdateState',
+    'Get-ServerStatus', 'Get-StateViaWinRm', 'Get-StateViaWmi', 'Get-TcpAddresses', 'New-Stopwatch',
+    'Open-RemoteSystemLog', 'Set-RecentFailure', 'Start-TcpConnect', 'Test-TcpPort', 'Write-LogError', 'Write-RebootEvents'
+)
+$CheckVariables = @('FailureRetryMinutes', 'HungFailureMs', 'HklmHive', 'WinRmOptions', 'WmiOptions', 'SccmBusyStates', 'SccmEvalStates', 'LevelRank', 'FileMinRank')
+$CheckSteps = @{}   # server -> its steps: @{ Name; Command; Params }
+$CheckJobs  = @{}   # server -> running worker (Ps, Handle) and its Result
+$CheckPool  = $null
+
+# Write-Log inside a worker: keeps the line for the main loop
+$CheckLogFunction = @'
+param([string]$Message, [string]$Level = 'INFO', [string]$Code = '', $Data = $null, $At = $null)
+$global:CheckLog.Add([PSCustomObject]@{ At = Get-Date; Message = $Message; Level = $Level; Code = $Code; Data = $Data })
+'@
+
+# One server in a worker. $Failures: the server's entries of the three
+# failure caches (event log, WinRM, WMI); the worker returns them updated.
+# After a failed Status step the other steps are not run.
+$CheckWorker = @'
+param([string]$Server, [object[]]$Steps, [object[]]$Failures)
+$global:EventLogFailures = @{}; $global:WinRmFailures = @{}; $global:WmiFailures = @{}
+if ($Failures[0]) { $EventLogFailures[$Server] = $Failures[0] }
+if ($Failures[1]) { $WinRmFailures[$Server]    = $Failures[1] }
+if ($Failures[2]) { $WmiFailures[$Server]      = $Failures[2] }
+$Done = @{}
+foreach ($S in $Steps) {
+    $global:CheckLog = New-Object System.Collections.Generic.List[object]
+    $R = [PSCustomObject]@{ Result = $null; Error = $null; Log = $global:CheckLog }
+    $P = $S.Params
+    try { $R.Result = & $S.Command @P } catch { $R.Error = $_ }
+    $Done[$S.Name] = $R
+    if ($S.Name -eq 'Status' -and $R.Error) { break }
+}
+[PSCustomObject]@{ Steps = $Done; Failures = @($EventLogFailures[$Server], $WinRmFailures[$Server], $WmiFailures[$Server]) }
+'@
+
+# $Steps: server -> list of @{ Name; Command; Params }. With $ParallelChecks 1
+# or a single server only the steps are stored (they run in the main loop).
+function Start-ServerChecks {
+    param([hashtable]$Steps)
+    Stop-ServerChecks
+    $script:CheckSteps = $Steps
+    if ($ParallelChecks -le 1 -or $Steps.Count -lt 2) { return }
+    try {
+        $Iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        foreach ($N in $CheckFunctions) {
+            $Iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($N, (Get-Item -LiteralPath "function:$N").ScriptBlock.ToString())))
+        }
+        $Iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry('Write-Log', $CheckLogFunction)))
+        foreach ($V in $CheckVariables) {
+            $Iss.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry($V, (Get-Variable -Name $V -ValueOnly), '')))
+        }
+        $script:CheckPool = [runspacefactory]::CreateRunspacePool(1, $ParallelChecks, $Iss, $Host)
+        $script:CheckPool.Open()
+        foreach ($Server in $Steps.Keys) {
+            $Ps = [powershell]::Create()
+            $Ps.RunspacePool = $script:CheckPool
+            $null = $Ps.AddScript($CheckWorker).AddArgument($Server).AddArgument(@($Steps[$Server])).AddArgument(@($EventLogFailures[$Server], $WinRmFailures[$Server], $WmiFailures[$Server]))
+            $script:CheckJobs[$Server] = [PSCustomObject]@{ Ps = $Ps; Handle = $Ps.BeginInvoke(); Result = $null }
+        }
+        Write-Log "Checking $($Steps.Count) server(s) in parallel, $ParallelChecks at a time." 'DEBUG' -Code 'checks.parallel'
+    } catch {
+        Write-Log "Parallel checks not available ($(Get-InnermostMessage $_.Exception)) - checking one server at a time." 'WARN' -Code 'checks.parallel.error'
+        Stop-ServerChecks
+        $script:CheckSteps = $Steps
+    }
+}
+
+# Result of one step for a server: from its worker (its log lines are written
+# now; an error is thrown again), or - no worker - the step runs here.
+function Get-ServerCheck {
+    param([string]$Server, [string]$Step)
+    $J = $script:CheckJobs[$Server]
+    if ($null -ne $J -and $null -ne $J.Ps) {
+        while (-not $J.Handle.AsyncWaitHandle.WaitOne(500)) { }   # short waits: Ctrl+C still works
+        try {
+            $J.Result = @($J.Ps.EndInvoke($J.Handle))[0]
+            $Caches = @($EventLogFailures, $WinRmFailures, $WmiFailures)
+            for ($i = 0; $i -lt 3; $i++) {
+                if ($J.Result.Failures[$i]) { $Caches[$i][$Server] = $J.Result.Failures[$i] } else { $Caches[$i].Remove($Server) }
+            }
+        } catch {
+            Write-Log "[Checks][$Server] parallel check failed ($(Get-InnermostMessage $_.Exception)) - checking here." 'DEBUG' -Code 'checks.worker.error'
+            $J.Result = $null
+        } finally {
+            $J.Ps.Dispose()
+            $J.Ps = $null
+        }
+    }
+    $R = $null
+    if ($null -ne $J -and $null -ne $J.Result -and $J.Result.Steps.ContainsKey($Step)) {
+        $R = $J.Result.Steps[$Step]
+        $J.Result.Steps.Remove($Step)   # asked again later: runs here
+    }
+    if ($null -eq $R) {
+        $Def = @($script:CheckSteps[$Server] | Where-Object { $_.Name -eq $Step })[0]
+        if ($null -eq $Def) { throw "No check '$Step' defined for $Server" }
+        $P = $Def.Params
+        return (& $Def.Command @P)
+    }
+    foreach ($L in $R.Log) { Write-Log $L.Message $L.Level -Code $L.Code -Data $L.Data -At $L.At }
+    if ($null -ne $R.Error) { throw $R.Error }
+    return $R.Result
+}
+
+# Ends the pool. Workers still running (Ctrl+C) are told to stop and left to
+# end on their own: they only read.
+function Stop-ServerChecks {
+    $Running = $false
+    foreach ($J in @($script:CheckJobs.Values)) {
+        if ($null -eq $J.Ps) { continue }
+        if ($J.Handle.IsCompleted) { $J.Ps.Dispose() } else { $Running = $true; try { $null = $J.Ps.BeginStop($null, $null) } catch {} }
+    }
+    $script:CheckJobs.Clear()
+    $script:CheckSteps = @{}
+    if ($null -ne $script:CheckPool) {
+        if (-not $Running) { try { $script:CheckPool.Close(); $script:CheckPool.Dispose() } catch {} }
+        $script:CheckPool = $null
+    }
+}
+
+# ------------------------------------------------------------------------------
 # -InstallOnly: install this month's update on servers SCCM does not patch
 # (no SCCM client, the SCCM install failed, or SCCM lists nothing missing
 # although the build is behind: not deployed to it). The update files come from
@@ -3347,6 +3482,7 @@ function Complete-Run {
         if ($script:ExitCode -eq 0) { $script:ExitCode = 1 }
     }
     Unlock-AllServers
+    Stop-ServerChecks
 
     # Every error PowerShell recorded DURING THIS RUN, including the ones the
     # script handled. Older records (from the console before the run) can hold
@@ -3422,7 +3558,7 @@ try {
         RebootTimeoutMinutes = $RebootTimeoutMinutes; F5DrainSeconds = $F5DrainSeconds
         F5MonitorSettleSeconds = $F5MonitorSettleSeconds; SqlSyncTimeoutMinutes = $SqlSyncTimeoutMinutes
         ExpectedBuildsPath = $ExpectedBuildsPath
-        LogLevel = $LogLevel; ShutdownGraceSeconds = $ShutdownGraceSeconds; PollIntervalSeconds = $PollIntervalSeconds
+        LogLevel = $LogLevel; ShutdownGraceSeconds = $ShutdownGraceSeconds; PollIntervalSeconds = $PollIntervalSeconds; ParallelChecks = $ParallelChecks
         ClockSkewToleranceMinutes = $ClockSkewToleranceMinutes; ShutdownReason = $ShutdownReason
         MailDebug = $MailDebug; SettingsFileKeys = @($LocalSettings.Keys | Sort-Object); InstallOnly = [bool]$InstallOnly
         BoundParameters = @($PSBoundParameters.Keys)
@@ -3721,6 +3857,18 @@ try {
     Write-Log "=== STAGE 1: Pre-Check for $($State.Count) target server(s) ==="
     $PreData = @{}
     $PreSql  = @{}
+    $Since48 = (Get-Date).AddDays(-2)
+    $Steps   = @{}
+    foreach ($Server in @($State.Keys)) {
+        $Steps[$Server] = @(
+            @{ Name = 'Status'; Command = 'Get-ServerStatus';    Params = @{ ComputerName = $Server } }
+            # Only at -LogLevel Trace: it costs seconds per server, and the
+            # events around a reboot are logged after it anyway (Stage 3)
+            @{ Name = 'Events'; Command = 'Write-RebootEvents';  Params = @{ Server = $Server; Since = $Since48; Max = 15; Label = 'pre-check, last 48 h'; Level = 'TRACE' } }
+            @{ Name = 'Sccm';   Command = 'Get-SccmUpdateState'; Params = @{ Server = $Server } }
+        )
+    }
+    Start-ServerChecks $Steps
     # Access probe, all servers at once: the TCP ports this script uses.
     # With the lines below it makes a dry run the pre-flight check.
     $Probe = New-Object System.Collections.Generic.List[object]
@@ -3739,13 +3887,11 @@ try {
         $Dns = Get-DnsSummary -ComputerName $Server
         Write-Log "[Pre-Check][$Server] DNS: $(if ($Dns.ok) { "$($Dns.ipv4_count) IPv4 / $($Dns.ipv6_count) IPv6 address(es)" } else { "FAILED - $($Dns.error)" }) in $($Dns.ms) ms" 'DEBUG' -Code 'server.dns' -Data $Dns
         try {
-            $Info = Get-ServerStatus -ComputerName $Server
+            $Info = Get-ServerCheck $Server 'Status'
             $PreData[$Server] = $Info
             Write-Log "[Pre-Check][$Server] ONLINE | Build: $($Info.BuildVer) [$($Info.OsName)] | LastBoot: $($Info.LastBoot) | Uptime: $($Info.Uptime) | NeedsReboot: $(Format-Flag $Info.NeedsReboot) $(if ($Info.PendingReasons) { "($($Info.PendingReasons))" })"
-            # Only at -LogLevel Trace: it costs seconds per server, and the
-            # events around a reboot are logged after it anyway (Stage 3)
-            Write-RebootEvents -Server $Server -Since (Get-Date).AddDays(-2) -Max 15 -Label 'pre-check, last 48 h' -Level 'TRACE'
-            $Sccm = Get-SccmUpdateState -Server $Server
+            $null = Get-ServerCheck $Server 'Events'
+            $Sccm = Get-ServerCheck $Server 'Sccm'
             $St.SccmBefore = $Sccm.Text
             $St.SccmState  = $Sccm.State
             $St.SccmMissing = @($Sccm.Updates).Count
@@ -3770,6 +3916,7 @@ try {
         }
     }
     $Ctx.Server = ''
+    Stop-ServerChecks
 
     # Access per server: what this host can reach, and what would stop the
     # script on it. Blockers are ATTENTION in a dry run (the pre-flight check).
@@ -3928,6 +4075,17 @@ try {
     }
 
     $PostData = @{}
+    $Steps    = @{}
+    foreach ($St in $State.Values) {
+        $Steps[$St.Server] = @(
+            @{ Name = 'Status'; Command = 'Get-ServerStatus';    Params = @{ ComputerName = $St.Server } }
+            @{ Name = 'Sccm';   Command = 'Get-SccmUpdateState'; Params = @{ Server = $St.Server } }
+        )
+        if ($St.RebootIssued) {
+            $Steps[$St.Server] += @{ Name = 'Events'; Command = 'Write-RebootEvents'; Params = @{ Server = $St.Server; Since = $St.IssuedAt.AddMinutes(-10); Max = 40; Label = 'around the reboot' } }
+        }
+    }
+    Start-ServerChecks $Steps
     $Summary = @(foreach ($St in $State.Values) {
         $Server = $St.Server
         $Ctx.Server = $Server
@@ -3935,7 +4093,7 @@ try {
 
         $Post = $null
         $PostError = $null
-        try { $Post = Get-ServerStatus -ComputerName $Server }
+        try { $Post = Get-ServerCheck $Server 'Status' }
         catch {
             $PostError = $_.Exception.Message
             Write-Log "[Post-Check][$Server] status failed" 'DEBUG' -Code 'postcheck.error' -Data (Get-ErrorDetail $_)
@@ -3952,7 +4110,7 @@ try {
             }
         }
 
-        $SccmAfter    = if ($null -ne $Post) { (Get-SccmUpdateState -Server $Server).Text } else { '' }
+        $SccmAfter    = if ($null -ne $Post) { (Get-ServerCheck $Server 'Sccm').Text } else { '' }
         $ClusterState = ''
         $SqlAfter     = $null
         $SqlAttention = $false
@@ -3969,7 +4127,7 @@ try {
             Add-Timeline $St 'booted.again' "boot $(Format-Time $Post.BootTime)"
         }
         if ($St.RebootIssued -and $null -ne $Post) {
-            Write-RebootEvents -Server $Server -Since $St.IssuedAt.AddMinutes(-10) -Max 40 -Label 'around the reboot'
+            $null = Get-ServerCheck $Server 'Events'
         }
 
         $Status = if ($null -eq $Post) { 'Unreachable' }

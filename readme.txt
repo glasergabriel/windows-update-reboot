@@ -36,8 +36,9 @@ REALLY rebooted (its boot time changed - answering on the network is not
 enough).
 
   Stage 1  Pre-check     Every server: reachability, Windows build, boot
-                         time, pending-reboot flags, recent boot/shutdown
-                         events. SQL nodes: AG health and cluster state.
+                         time, pending-reboot flags, SCCM state. SQL nodes:
+                         AG health and cluster state. Status and SCCM are
+                         read for 10 servers at once (Stage 3 too).
   Stage 2  Waves         Waves run in order of their name. Inside a wave:
                            normal wave   -> all servers together
                            F5_Drain wave -> one at a time, out of the F5 pool
@@ -1099,6 +1100,13 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.18.0 Stage 1 and Stage 3 read status, SCCM state and event logs of
+         10 servers at once (runspace pool, $ParallelChecks in the
+         script; 1 = one after another as before). Only reading runs in
+         parallel: SQL, F5, app checks and every decision stay in order.
+         The debug log stays grouped per server in the same order; a
+         line keeps the time it was read, so times can go back a little
+         at the start of the next server's lines.
   2.17.0 Faster checks. A call that hangs 10 s or more (event log, WMI
          over DCOM, WinRM, SCCM - usually a firewall dropping RPC's
          dynamic ports) is not tried again for the rest of the run, until
