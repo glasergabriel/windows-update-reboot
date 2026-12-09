@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.18.0   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.18.1   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -74,8 +74,9 @@
     "build" is CurrentBuild.UBR as winver shows it (10.0. prefix optional);
     the os column is only a label - servers are matched by build number.
     A server below its expected build is reported BEHIND.
-    When left out, expected_builds.csv in the script's own folder is used if
-    it exists (write it with Update-ExpectedBuilds.ps1). A file older than 35
+    When left out: ExpectedBuildsPath from Staged-Reboot.settings.psd1, else
+    expected_builds.csv in the script's own folder if it exists (write it
+    with Update-ExpectedBuilds.ps1). A file older than 35
     days gets a WARN line. With no file at all, every server is compared
     with the newest build of the same Windows version found in this run
     (catches servers left behind, but not a month where all of them missed
@@ -315,7 +316,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.18.0'
+$ScriptVersion = '2.18.1'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -3672,8 +3673,17 @@ try {
     }
 
     # --- Expected builds (optional): OS build number -> UBR this month's update must reach ---
-    # Without -ExpectedBuildsPath, expected_builds.csv next to this script is used when it exists.
+    # Without -ExpectedBuildsPath: ExpectedBuildsPath from the settings file
+    # (must exist), else expected_builds.csv next to this script when it exists.
     $ExpectedBuilds = @{}
+    if (-not $ExpectedBuildsPath -and $LocalSettings.ExpectedBuildsPath) {
+        # Checked BEFORE the assignment: the parameter's ValidateScript also
+        # runs on assignment and would throw its own, less clear error
+        $FromSettings = [string]$LocalSettings.ExpectedBuildsPath
+        if (-not (Test-Path -LiteralPath $FromSettings -PathType Leaf)) { Stop-Run "Expected builds file $FromSettings (ExpectedBuildsPath in the settings file) not found. Nothing was changed." }
+        $ExpectedBuildsPath = $FromSettings
+        Write-Log "No -ExpectedBuildsPath given: using $ExpectedBuildsPath (settings file)" 'INFO' -Code 'build.file.settings'
+    }
     if (-not $ExpectedBuildsPath) {
         $DefaultBuildsPath = Join-Path $PSScriptRoot 'expected_builds.csv'
         if (Test-Path -LiteralPath $DefaultBuildsPath -PathType Leaf) {
@@ -3728,7 +3738,7 @@ try {
         }
     } else {
         if ($InstallOnly) { Stop-Run "-InstallOnly needs the expected builds file with the update files from SCCM (Update-ExpectedBuilds.ps1). Nothing was changed." }
-        Write-Log "No expected builds file (no -ExpectedBuildsPath, no expected_builds.csv next to the script): each server's build is compared with the newest build of the same Windows version in this run." 'INFO' -Code 'build.fleet'
+        Write-Log "No expected builds file (no -ExpectedBuildsPath, none in the settings file, no expected_builds.csv next to the script): each server's build is compared with the newest build of the same Windows version in this run." 'INFO' -Code 'build.fleet'
     }
 
     # --- SQL_AG prerequisites ---

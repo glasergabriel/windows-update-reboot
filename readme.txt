@@ -721,6 +721,10 @@ The build is compared with a baseline for that Windows version:
     With SiteServer = '<sccm server>' in Staged-Reboot.settings.psd1,
     -SiteServer can be left out (-SiteServer still wins when given).
     Invoke-TestPlan.ps1 uses it too for test D1.
+    ExpectedBuildsPath = '<file>' in the same settings file moves the file:
+    Update-ExpectedBuilds.ps1 writes it there (when -OutputPath is left
+    out) and Staged-Reboot.ps1 reads it from there (when
+    -ExpectedBuildsPath is left out; a missing file stops the run).
 
     Per Windows version it takes the newest DEPLOYED cumulative update in
     SCCM (Preview / Dynamic / .NET skipped), asks SCCM which servers report
@@ -1104,6 +1108,9 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.18.1 / Update-ExpectedBuilds.ps1 1.8.1: ExpectedBuildsPath in
+         Staged-Reboot.settings.psd1 - where Update-ExpectedBuilds writes
+         the file and Staged-Reboot reads it (parameters still win).
   Update-ExpectedBuilds.ps1 1.8.0 / Invoke-TestPlan.ps1 1.1.3: SiteServer
          can be set once in Staged-Reboot.settings.psd1; -SiteServer is no
          longer required.

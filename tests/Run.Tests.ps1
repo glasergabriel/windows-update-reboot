@@ -131,6 +131,20 @@ $BadKb = Join-Path $Work 'expected_builds_badkb.csv'
 $R = Invoke-TestRun 'install-badkb' $InstallEnv -Extra "-Live -Force -InstallOnly -ExpectedBuildsPath '$BadKb'"
 Assert-That ($R.Code -ne 0 -and $R.Console -match 'is not like KB5012345' -and $R.Console -notmatch 'TEST: INSTALL') 'stops before any change' "exit $($R.Code)"
 
+Write-Host '=== ExpectedBuildsPath from the settings file'
+$SettingsFile = Join-Path $Work 'Staged-Reboot.settings.psd1'
+$SettingsText = [System.IO.File]::ReadAllText($SettingsFile)
+try {
+    $SettingsText.Replace('@{', "@{ ExpectedBuildsPath = '$Builds';") | Set-Content -LiteralPath $SettingsFile -Encoding Ascii
+    $R = Invoke-TestRun 'builds-settings' $InstallEnv -Extra '-InstallOnly'
+    Assert-That ($R.Log -match 'No -ExpectedBuildsPath given: using .* \(settings file\)' -and $R.Rows['web-01'].Action -eq 'DryRun (would install)') 'the settings file names the expected builds file' (Get-Actions $R)
+    $SettingsText.Replace('@{', "@{ ExpectedBuildsPath = '$(Join-Path $Work 'missing_builds.csv')';") | Set-Content -LiteralPath $SettingsFile -Encoding Ascii
+    $R = Invoke-TestRun 'builds-settings-missing' $InstallEnv -Extra '-Live -Force -InstallOnly'
+    Assert-That ($R.Code -ne 0 -and $R.Console -match 'ExpectedBuildsPath in the settings file\) not found' -and $R.Console -notmatch 'TEST: INSTALL') 'file in the settings file missing: stops before any change' "exit $($R.Code)"
+} finally {
+    [System.IO.File]::WriteAllText($SettingsFile, $SettingsText)
+}
+
 # F5 wave + app check: web-01, web-02 in one F5_Drain wave, app-01 after it
 $F5Csv = Join-Path $Work 'f5_waves.csv'
 @('servername,wave,checkurl', 'web-01,Wave1_F5_Drain,', 'web-02,Wave1_F5_Drain,', 'app-01,Wave2_App,http://app-01/health') | Set-Content -LiteralPath $F5Csv -Encoding Ascii

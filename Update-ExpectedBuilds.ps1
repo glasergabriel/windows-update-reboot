@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Update-ExpectedBuilds.ps1 - version 1.8.0
+# Update-ExpectedBuilds.ps1 - version 1.8.1
 
 <#
 .SYNOPSIS
@@ -49,7 +49,8 @@
     Three-character site code. Found automatically when left out.
 
 .PARAMETER OutputPath
-    File to write. Default C:\Scripts\stage-reboot\expected_builds.csv
+    File to write. Default: ExpectedBuildsPath from Staged-Reboot.settings.psd1,
+    else C:\Scripts\stage-reboot\expected_builds.csv
 
 .PARAMETER SampleSize
     How many reference servers to read per Windows version (1-10, default 3).
@@ -245,18 +246,25 @@ function Get-UpdateFiles {
 # Dot-sourced (for testing the functions): stop here.
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-# No -SiteServer: take it from the local settings file (not in git)
+# Local settings file (not in git): SiteServer when -SiteServer is left out,
+# ExpectedBuildsPath when -OutputPath is left out
+$SettingsPath = Join-Path $PSScriptRoot 'Staged-Reboot.settings.psd1'
+$Settings     = @{}
+if (Test-Path -LiteralPath $SettingsPath -PathType Leaf) {
+    try { $Settings = Import-PowerShellDataFile -LiteralPath $SettingsPath -ErrorAction Stop }
+    catch { Write-Host "ERROR: settings file $SettingsPath could not be read: $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
+}
 if (-not $SiteServer) {
-    $SettingsPath = Join-Path $PSScriptRoot 'Staged-Reboot.settings.psd1'
-    if (Test-Path -LiteralPath $SettingsPath -PathType Leaf) {
-        try { $SiteServer = [string](Import-PowerShellDataFile -LiteralPath $SettingsPath -ErrorAction Stop).SiteServer }
-        catch { Write-Host "ERROR: settings file $SettingsPath could not be read: $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
-    }
+    $SiteServer = [string]$Settings.SiteServer
     if (-not $SiteServer) {
         Write-Host "ERROR: no SCCM site server - give -SiteServer, or add SiteServer = '<sccm server>' to $SettingsPath" -ForegroundColor Red
         exit 2
     }
     Write-Host "SCCM site server from the settings file: $SiteServer"
+}
+if (-not $PSBoundParameters.ContainsKey('OutputPath') -and $Settings.ExpectedBuildsPath) {
+    $OutputPath = [string]$Settings.ExpectedBuildsPath
+    Write-Host "Output file from the settings file: $OutputPath"
 }
 
 # ---------------------------------------------------------------------------

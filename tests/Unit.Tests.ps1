@@ -332,3 +332,8 @@ $Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Ueb -NoWrite 
 Assert-That ($Out -match 'from the settings file: no-such-host\.invalid' -and $Code -eq 2) 'SiteServer from the settings file is used' "exit $Code"
 $Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Ueb -SiteServer 'other-host.invalid' -NoWrite -OutputPath (Join-Path $UebDir 'x.csv') 2>&1 | Out-String)
 Assert-That ($Out -notmatch 'from the settings file') '-SiteServer wins over the settings file'
+"@{ SiteServer = 'no-such-host.invalid'; ExpectedBuildsPath = 'D:\builds\eb.csv' }" | Set-Content -LiteralPath (Join-Path $UebDir 'Staged-Reboot.settings.psd1') -Encoding Ascii
+$Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Ueb -NoWrite 2>&1 | Out-String)
+Assert-That ($Out -match 'Output file from the settings file: D:\\builds\\eb\.csv') 'ExpectedBuildsPath from the settings file is the output file'
+$Out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Ueb -NoWrite -OutputPath (Join-Path $UebDir 'x.csv') 2>&1 | Out-String)
+Assert-That ($Out -notmatch 'Output file from the settings file') '-OutputPath wins over the settings file'
