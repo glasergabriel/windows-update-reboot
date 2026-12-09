@@ -14,7 +14,7 @@ $FlakyCalls           = 0
 function Get-LockPath { param([string]$Server) Join-Path $env:T_LOCKDIR "$Server.lock" }
 
 function Get-ServerStatus {
-    param([string]$ComputerName, [string]$DiagLevel = 'DEBUG', [switch]$BootOnly)
+    param([string]$ComputerName, [string]$DiagLevel = 'DEBUG', [switch]$BootOnly, [switch]$NoBoot)
     $St   = $State[$ComputerName]
     $Boot = (Get-Date).AddDays(-4)
     if ($Ctx.Stage -eq 'STAGE3' -and $St.RebootIssued) {
@@ -28,7 +28,7 @@ function Get-ServerStatus {
     $Need = $Ctx.Stage -ne 'STAGE3' -and -not $env:T_NOPENDING
     [PSCustomObject]@{ Online = $true; NeedsReboot = $Need; PendingReasons = $(if ($Need) { 'RebootPending' } else { '' })
         BuildVer = '10.0.26100.33822'; OsBuild = 26100; OsUbr = 33822; OsName = 'Windows Server 2025 Standard (24H2)'; BuildSource = 'Registry'
-        BootTime = $Boot; BootSource = 'Event6005'; LastBoot = $Boot.ToString('yyyy-MM-dd HH:mm:ss'); Uptime = '0d 0h 1m' }
+        BootTime = $(if ($NoBoot) { $null } else { $Boot }); BootSource = $(if ($NoBoot) { 'NotRead' } else { 'Event6005' }); LastBoot = $Boot.ToString('yyyy-MM-dd HH:mm:ss'); Uptime = '0d 0h 1m' }
 }
 function Wait-ServersRebooted { param($Targets, $TimeoutMinutes)
     foreach ($K in @($Targets.Keys)) { $Targets[$K].Verified = $true; $Targets[$K].Timing['BootTimeAfter'] = $Targets[$K].IssuedAt.AddSeconds(5) }

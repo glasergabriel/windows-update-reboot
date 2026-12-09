@@ -244,3 +244,19 @@ $E = try { Test-TcpPort -ComputerName 'no-such-host.invalid' -Port 445 -TimeoutM
 Assert-That ($E -like 'Port 445 unreachable*') 'unknown host: Test-TcpPort throws' "$E"
 $T = Get-SqlTcpTarget 'sql-01.corp.example'
 Assert-That ($T.Port -eq 1433 -and (Get-SqlTcpTarget 'sql-01,14330').Port -eq 14330 -and $null -eq (Get-SqlTcpTarget 'sql-01\PROD')) 'SQL probe port: 1433 / host,port / named instance none'
+
+Write-Host '=== Failure cache (event log, WinRM, WMI)'
+. ([scriptblock]::Create((Get-FunctionText 'Get-RecentFailure', 'Set-RecentFailure', 'Clear-ServerFailures')))
+$FailureRetryMinutes = 5
+$HungFailureMs       = 10000
+$EventLogFailures = @{}; $WinRmFailures = @{}; $WmiFailures = @{}
+Set-RecentFailure $EventLogFailures 'quick' 'refused' -Ms 200
+Set-RecentFailure $EventLogFailures 'hung' 'RPC server unavailable' -Ms 21000
+Set-RecentFailure $WmiFailures 'hung' 'Timed out' -Ms 30000
+Assert-That ($null -ne (Get-RecentFailure $EventLogFailures 'quick') -and (Get-RecentFailure $EventLogFailures 'hung').Hung) 'fresh failures are returned; a 21 s one is marked hung'
+$EventLogFailures['quick'].At = (Get-Date).AddMinutes(-6)
+$EventLogFailures['hung'].At  = (Get-Date).AddMinutes(-90)
+Assert-That ($null -eq (Get-RecentFailure $EventLogFailures 'quick')) 'a quick failure is tried again after 5 min'
+Assert-That ($null -ne (Get-RecentFailure $EventLogFailures 'hung')) 'a hung failure is kept for the run'
+Clear-ServerFailures 'hung'
+Assert-That ($null -eq (Get-RecentFailure $EventLogFailures 'hung') -and $null -eq (Get-RecentFailure $WmiFailures 'hung')) 'reboot by the script clears all failures of the server'

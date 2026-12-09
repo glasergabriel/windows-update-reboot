@@ -906,8 +906,8 @@ What the debug log records
   * Per server: DNS result (counts only), TCP 445 time, net use result,
     build, pending-reboot reasons, where the boot time came from.
   * Boot / shutdown / Windows Update events from each server's System log:
-    last 48 h before the run, and around each reboot (who started it,
-    unexpected shutdowns, update installs).
+    around each reboot (who started it, unexpected shutdowns, update
+    installs). The last 48 h before the run only with -LogLevel Trace.
   * Per-server timeline: reboot issued, went down, came back, boot
     confirmed, and every SQL / cluster / F5 step, with times.
   * SQL: every query with timing and result rows; replica and database
@@ -1072,10 +1072,11 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
   * The script path in the run environment shows the folder the script is
     run from.
   * Reading the System event log of a target needs admin rights there and
-    RPC through the firewall; if it fails it is only logged (DEBUG), the
-    server's event log is not tried again for 5 minutes, and the pagefile
-    timestamp is used
-    for the boot time.
+    RPC through the firewall; if it fails it is only logged (DEBUG) and the
+    pagefile timestamp is used for the boot time. The event log is not
+    tried again for 5 minutes - for the rest of the run if the call hung
+    10 s or more (a firewall dropping RPC), until the script reboots that
+    server. The same holds for WinRM and WMI (DCOM).
   * The admin host is detected by name (and localhost / 127.0.0.1 / ::1):
     a CSV line with the admin host's real IP address is not caught.
   * The build check does not ask WSUS or Microsoft which update is the
@@ -1098,6 +1099,15 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.17.0 Faster checks. A call that hangs 10 s or more (event log, WMI
+         over DCOM, WinRM, SCCM - usually a firewall dropping RPC's
+         dynamic ports) is not tried again for the rest of the run, until
+         the script reboots that server (was: again after 5 min, so every
+         stage waited 20-30 s per such server again). Where the event log
+         hung, SCCM is read over WinRM first. The check just before a
+         reboot no longer reads the boot time again (the pre-check has
+         it). The pre-check's 48 h event list only at -LogLevel Trace.
+         In a 35-server dry run, 6 such servers cost about 15 of 26 min.
   2.16.2 Servers with more than one DNS address: the TCP checks (SMB 445,
          RPC 135, WinRM, SQL) connect to all addresses at once. Before,
          only the first address was tried within the timeout, so a dead

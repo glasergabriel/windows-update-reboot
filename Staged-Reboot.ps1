@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.16.2   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.17.0   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -315,7 +315,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.16.2'
+$ScriptVersion = '2.17.0'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -939,22 +939,33 @@ function Get-DnsSummary {
 # keeps it open, so every open fails with "being used by another process".
 # After a failure the server's event log is not tried again for 5 minutes:
 # a blocked RPC call can hang for 20+ s and status checks run every few seconds.
+# A call that HUNG (10 s or more: a firewall dropping the RPC ports) is not
+# tried again for the rest of the run, until this script reboots the server.
 # Returns Session + Reader (close with Close-RemoteSystemLog). Throws on failure.
 # ------------------------------------------------------------------------------
 $EventLogFailures    = @{}
-$FailureRetryMinutes = 5   # event log, WinRM and WMI: no new try this soon after a failure
+$FailureRetryMinutes = 5       # event log, WinRM and WMI: no new try this soon after a failure
+$HungFailureMs       = 10000   # a failure that took this long is kept for the run (see Clear-ServerFailures)
 
-# The failure of $Name in a failure cache while it is recent, else $null.
+# The failure of $Name in a failure cache while it is recent (or hung), else $null.
 function Get-RecentFailure {
     param([hashtable]$Cache, [string]$Name)
     $F = $Cache[$Name]
-    if ($null -ne $F -and ((Get-Date) - $F.At).TotalMinutes -lt $FailureRetryMinutes) { return $F }
+    if ($null -ne $F -and ($F.Hung -or ((Get-Date) - $F.At).TotalMinutes -lt $FailureRetryMinutes)) { return $F }
     return $null
 }
 
+# -Ms: how long the failed call took; $HungFailureMs or more keeps it for the run.
 function Set-RecentFailure {
-    param([hashtable]$Cache, [string]$Name, [string]$Reason)
-    $Cache[$Name] = [PSCustomObject]@{ At = Get-Date; Reason = $Reason }
+    param([hashtable]$Cache, [string]$Name, [string]$Reason, [long]$Ms = 0)
+    $Cache[$Name] = [PSCustomObject]@{ At = Get-Date; Reason = $Reason; Hung = ($Ms -ge $HungFailureMs) }
+}
+
+# The script rebooted the server: try every protocol again (a reboot can
+# also bring changed firewall rules or services).
+function Clear-ServerFailures {
+    param([string]$Name)
+    foreach ($Cache in @($EventLogFailures, $WinRmFailures, $WmiFailures)) { $Cache.Remove($Name) }
 }
 
 function Open-RemoteSystemLog {
@@ -962,6 +973,7 @@ function Open-RemoteSystemLog {
     $Failure = Get-RecentFailure $EventLogFailures $ComputerName
     if ($Failure) { throw $Failure.Reason }
 
+    $Sw      = New-Stopwatch
     $Session = $null
     try {
         $null    = Test-TcpPort -ComputerName $ComputerName -Port 135 -TimeoutMs 1500
@@ -976,7 +988,7 @@ function Open-RemoteSystemLog {
     } catch {
         if ($null -ne $Session) { $Session.Dispose() }
         $Reason = "event log not reachable over RPC: $(Get-InnermostMessage $_.Exception)"
-        Set-RecentFailure $EventLogFailures $ComputerName $Reason
+        Set-RecentFailure $EventLogFailures $ComputerName $Reason -Ms $Sw.ElapsedMilliseconds
         throw $Reason
     }
 }
@@ -1065,16 +1077,16 @@ function Get-RemoteRebootEvents {
     $Events
 }
 
-# Logs the events at DEBUG. Never throws.
+# Logs the events at -Level (DEBUG by default). Never throws.
 function Write-RebootEvents {
-    param([string]$Server, [datetime]$Since, [int]$Max, [string]$Label)
-    if ($LevelRank['DEBUG'] -lt $FileMinRank) { return }
+    param([string]$Server, [datetime]$Since, [int]$Max, [string]$Label, [ValidateSet('TRACE', 'DEBUG')][string]$Level = 'DEBUG')
+    if ($LevelRank[$Level] -lt $FileMinRank) { return }
     $Sw = New-Stopwatch
     try {
         $Events = @(Get-RemoteRebootEvents -ComputerName $Server -Since $Since -Max $Max)
-        Write-Log "[Events][$Server] ${Label}: $($Events.Count) boot/shutdown/update event(s) since $(Format-Time $Since) (read in $($Sw.ElapsedMilliseconds) ms)" 'DEBUG' -Code 'server.events' -Data ([ordered]@{ label = $Label; events = $Events })
+        Write-Log "[Events][$Server] ${Label}: $($Events.Count) boot/shutdown/update event(s) since $(Format-Time $Since) (read in $($Sw.ElapsedMilliseconds) ms)" $Level -Code 'server.events' -Data ([ordered]@{ label = $Label; events = $Events })
     } catch {
-        Write-Log "[Events][$Server] ${Label}: System log not readable: $(Get-InnermostMessage $_.Exception)" 'DEBUG' -Code 'server.events.error' -Data (Get-ErrorDetail $_)
+        Write-Log "[Events][$Server] ${Label}: System log not readable: $(Get-InnermostMessage $_.Exception)" $Level -Code 'server.events.error' -Data (Get-ErrorDetail $_)
     }
 }
 
@@ -1188,6 +1200,7 @@ function Get-StateViaWinRm {
     param([string]$ComputerName)
     $Failure = Get-RecentFailure $WinRmFailures $ComputerName
     if ($Failure) { return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Failure.Reason } }
+    $Sw = New-Stopwatch
     try {
         $R = Invoke-Command -ComputerName $ComputerName -SessionOption $WinRmOptions -ErrorAction Stop -ScriptBlock {
             $Cv   = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
@@ -1206,7 +1219,7 @@ function Get-StateViaWinRm {
         if ($R.Build -notmatch '^\d+$' -or $R.Ubr -notmatch '^\d+$') { throw "CurrentBuildNumber '$($R.Build)' / UBR '$($R.Ubr)' not usable" }
     } catch {
         $Reason = "PowerShell remoting failed: $(Get-InnermostMessage $_.Exception)"
-        Set-RecentFailure $WinRmFailures $ComputerName $Reason
+        Set-RecentFailure $WinRmFailures $ComputerName $Reason -Ms $Sw.ElapsedMilliseconds
         return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Reason }
     }
     $WinRmFailures.Remove($ComputerName)
@@ -1230,6 +1243,7 @@ function Get-StateViaWmi {
     param([string]$ComputerName)
     $Failure = Get-RecentFailure $WmiFailures $ComputerName
     if ($Failure) { return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Failure.Reason } }
+    $Sw  = New-Stopwatch
     $Cim = $null
     try {
         $null = Test-TcpPort -ComputerName $ComputerName -Port 135 -TimeoutMs 1500
@@ -1261,7 +1275,7 @@ function Get-StateViaWmi {
         if ($R.Build -notmatch '^\d+$' -or $R.Ubr -notmatch '^\d+$') { throw "CurrentBuildNumber '$($R.Build)' / UBR '$($R.Ubr)' not usable" }
     } catch {
         $Reason = "WMI (DCOM) failed: $((Get-InnermostMessage $_.Exception).TrimEnd('.'))"
-        Set-RecentFailure $WmiFailures $ComputerName $Reason
+        Set-RecentFailure $WmiFailures $ComputerName $Reason -Ms $Sw.ElapsedMilliseconds
         return [PSCustomObject]@{ Os = $null; Pending = $null; Error = $Reason }
     } finally {
         if ($null -ne $Cim) { Remove-CimSession -CimSession $Cim -ErrorAction SilentlyContinue }
@@ -1292,9 +1306,11 @@ function ConvertTo-RemoteState {
 # Logs a diagnostic line (timings of every sub-check) at $DiagLevel.
 # -BootOnly (reboot polling): only reachability + boot time; build and
 # pending-reboot fields are $null (the remote registry may not be up yet).
+# -NoBoot (check just before a reboot): no boot time read (BootTime $null);
+# the pre-check already has it, and on some servers it costs 20 s.
 # ------------------------------------------------------------------------------
 function Get-ServerStatus {
-    param([string]$ComputerName, [ValidateSet('TRACE', 'DEBUG')][string]$DiagLevel = 'DEBUG', [switch]$BootOnly)
+    param([string]$ComputerName, [ValidateSet('TRACE', 'DEBUG')][string]$DiagLevel = 'DEBUG', [switch]$BootOnly, [switch]$NoBoot)
 
     $Total = New-Stopwatch
     $Diag  = [ordered]@{}
@@ -1359,14 +1375,18 @@ function Get-ServerStatus {
             }
         }
 
-        $Sw.Restart()
-        $Boot = Get-RemoteBootTime -ComputerName $ComputerName
-        $Diag.boot_ms     = $Sw.ElapsedMilliseconds
-        $Diag.boot_source = $Boot.Source
-        if ($Boot.Detail) { $Diag.boot_detail = $Boot.Detail }
+        if ($NoBoot) {
+            $Boot = [PSCustomObject]@{ Time = $null; Source = 'NotRead'; Detail = '' }
+        } else {
+            $Sw.Restart()
+            $Boot = Get-RemoteBootTime -ComputerName $ComputerName
+            $Diag.boot_ms     = $Sw.ElapsedMilliseconds
+            $Diag.boot_source = $Boot.Source
+            if ($Boot.Detail) { $Diag.boot_detail = $Boot.Detail }
+        }
         $Diag.total_ms = $Total.ElapsedMilliseconds
 
-        $Line = "[Status][$ComputerName] Online | boot $(Format-Time $Boot.Time) ($($Boot.Source))"
+        $Line = "[Status][$ComputerName] Online$(if (-not $NoBoot) { " | boot $(Format-Time $Boot.Time) ($($Boot.Source))" })"
         if (-not $BootOnly) {
             $Line += " | build $($Os.Version) | pending reboot $(Format-Flag $Pending.NeedsReboot)$(if ($Pending.Reasons) { " ($($Pending.Reasons))" })"
         }
@@ -1446,6 +1466,7 @@ function Wait-ServersRebooted {
             }
             if (Test-RebootCompleted -Status $Status -IssuedAt $St.IssuedAt -PreBootTime $St.PreBootTime) {
                 $St.Verified = $true
+                Clear-ServerFailures $S
                 $St.Timing['VerifiedAt']    = Get-Date
                 $St.Timing['BootTimeAfter'] = $Status.BootTime
                 $St.LastPoll = "poll #${Attempt}: reboot confirmed"
@@ -2455,11 +2476,15 @@ function Get-SccmUpdateState {
     $Sw = New-Stopwatch
     $Errors = New-Object System.Collections.Generic.List[string]
     $Result = $null
-    foreach ($Protocol in 'Dcom', 'Wsman') {
+    # The event log hung: RPC's dynamic ports are likely blocked, and DCOM uses
+    # them too. Try WinRM first there (DCOM stays the fallback).
+    $Order = if ((Get-RecentFailure $EventLogFailures $Server).Hung) { 'Wsman', 'Dcom' } else { 'Dcom', 'Wsman' }
+    foreach ($Protocol in $Order) {
         $Cache = if ($Protocol -eq 'Dcom') { $WmiFailures } else { $WinRmFailures }
         $F = Get-RecentFailure $Cache $Server
         if ($F) { $Errors.Add("$Protocol skipped (failed $([math]::Round(((Get-Date) - $F.At).TotalSeconds)) s ago)"); continue }
         $Cim = $null
+        $Try = New-Stopwatch
         try {
             if ($Protocol -eq 'Dcom') {
                 $null = Test-TcpPort -ComputerName $Server -Port 135 -TimeoutMs 1500
@@ -2478,7 +2503,11 @@ function Get-SccmUpdateState {
             $Result = ConvertTo-SccmState -Updates $Updates -Reboot $Reboot
             break
         } catch {
-            $Errors.Add("$Protocol`: $((Get-InnermostMessage $_.Exception).TrimEnd('.'))")
+            $Why = "$Protocol`: $((Get-InnermostMessage $_.Exception).TrimEnd('.'))"
+            $Errors.Add($Why)
+            # Only a hung attempt is cached here: a quick SCCM-only error (for
+            # example no rights on root/ccm) says nothing about the protocol.
+            if ($Try.ElapsedMilliseconds -ge $HungFailureMs) { Set-RecentFailure $Cache $Server "SCCM $Why" -Ms $Try.ElapsedMilliseconds }
         } finally {
             if ($null -ne $Cim) { Remove-CimSession -CimSession $Cim -ErrorAction SilentlyContinue }
         }
@@ -2855,6 +2884,7 @@ function Invoke-RemoteReboot {
         return
     }
     Write-Log "[Reboot][$Server] Initiating restart..."
+    Clear-ServerFailures $Server
     $Sw = New-Stopwatch
     $NetOut = net use "\\$Server\IPC$" 2>&1
     Write-Log "[Reboot][$Server] net use IPC$ exit $LASTEXITCODE" 'DEBUG' -Code 'reboot.netuse' -Data ([ordered]@{ output = ($NetOut | Out-String).Trim() })
@@ -2909,7 +2939,10 @@ function Invoke-Wave {
         }
 
         try {
-            $Info = Get-ServerStatus -ComputerName $Server
+            # Boot time from the pre-check: a reboot counts only if the server
+            # booted after it was issued (Test-RebootCompleted), so an older
+            # value here cannot confirm a reboot that did not happen.
+            $Info = Get-ServerStatus -ComputerName $Server -NoBoot
             if (-not ($ForceRebootAll -or $Info.NeedsReboot -eq $true)) {
                 if ($null -eq $Info.NeedsReboot) {
                     # Not rebooted because the script could not tell - that is not "nothing to do"
@@ -2947,14 +2980,14 @@ function Invoke-Wave {
             }
             if ($IsF5) { $Drained = Enter-F5Drain -Server $Server -St $St }
 
-            $St.PreBootTime = $Info.BootTime
+            $St.PreBootTime = if ($PreData[$Server]) { $PreData[$Server].BootTime } else { $null }
             $St.IssuedAt    = Get-Date
             Invoke-RemoteReboot -Server $Server
             $St.RebootIssued = -not $DryRun
             $St.Action       = if ($DryRun) { 'DryRun (simulated)' } else { 'Reboot issued' }
             if (-not $DryRun) {
                 $St.Timing['IssuedAt'] = $St.IssuedAt
-                Add-Timeline $St 'reboot.issued' "previous boot $(Format-Time $Info.BootTime)"
+                Add-Timeline $St 'reboot.issued' "previous boot $(Format-Time $St.PreBootTime)"
             }
         } catch {
             # Read before the recovery below resets SqlPaused
@@ -3709,7 +3742,9 @@ try {
             $Info = Get-ServerStatus -ComputerName $Server
             $PreData[$Server] = $Info
             Write-Log "[Pre-Check][$Server] ONLINE | Build: $($Info.BuildVer) [$($Info.OsName)] | LastBoot: $($Info.LastBoot) | Uptime: $($Info.Uptime) | NeedsReboot: $(Format-Flag $Info.NeedsReboot) $(if ($Info.PendingReasons) { "($($Info.PendingReasons))" })"
-            Write-RebootEvents -Server $Server -Since (Get-Date).AddDays(-2) -Max 15 -Label 'pre-check, last 48 h'
+            # Only at -LogLevel Trace: it costs seconds per server, and the
+            # events around a reboot are logged after it anyway (Stage 3)
+            Write-RebootEvents -Server $Server -Since (Get-Date).AddDays(-2) -Max 15 -Label 'pre-check, last 48 h' -Level 'TRACE'
             $Sccm = Get-SccmUpdateState -Server $Server
             $St.SccmBefore = $Sccm.Text
             $St.SccmState  = $Sccm.State
