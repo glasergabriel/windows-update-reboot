@@ -6,7 +6,7 @@
 function Write-Log { param($Message, $Level = 'INFO', $Code, $Data) $script:LogLines.Add("[$Level] $Message") }
 $script:LogLines = New-Object System.Collections.Generic.List[string]
 
-. ([scriptblock]::Create((Get-FunctionText 'New-AliasName', 'Register-Alias', 'Test-IsIpAddress', 'ConvertTo-Fqdn', 'Get-ShortName', 'Register-HostAlias', 'Update-AliasRegex', 'Protect-Text', 'Get-InnermostMessage', 'Get-SqlOpenErrorText', 'Test-SqlClusterLayout', 'New-Stopwatch', 'Format-Time', 'Test-TcpPort', 'Get-SqlTcpTarget', 'Invoke-SqlQuery', 'Get-ErrorDetail', 'Get-LockPath', 'Read-RunLock', 'Lock-Server', 'Unlock-AllServers', 'ConvertTo-SccmState', 'Send-DebugMail')))
+. ([scriptblock]::Create((Get-FunctionText 'New-AliasName', 'Register-Alias', 'Test-IsIpAddress', 'ConvertTo-Fqdn', 'Get-ShortName', 'Register-HostAlias', 'Update-AliasRegex', 'Protect-Text', 'Get-InnermostMessage', 'Get-SqlOpenErrorText', 'Test-SqlClusterLayout', 'New-Stopwatch', 'Format-Time', 'Get-TcpAddresses', 'Start-TcpConnect', 'Connect-TcpAny', 'Test-TcpPort', 'Get-SqlTcpTarget', 'Invoke-SqlQuery', 'Get-ErrorDetail', 'Get-LockPath', 'Read-RunLock', 'Lock-Server', 'Unlock-AllServers', 'ConvertTo-SccmState', 'Send-DebugMail')))
 . ([scriptblock]::Create((Get-AssignmentText 'SccmEvalStates')))
 . ([scriptblock]::Create((Get-AssignmentText 'SccmBusyStates')))
 
@@ -171,7 +171,7 @@ $P = @(Select-DismPackages -Files @('\\s\a\Windows10.0-KB5099999-x64.cab', '\\s\
 Assert-That ($P.Count -eq 1 -and $P[0] -like '*.cab') 'no .msu: the .cab file' ($P -join ', ')
 
 Write-Host '=== App check result'
-. ([scriptblock]::Create((Get-FunctionText 'ConvertTo-AppHealth', 'Get-UrlStatus', 'Test-TcpPorts', 'Get-SqlTcpTarget')))
+. ([scriptblock]::Create((Get-FunctionText 'ConvertTo-AppHealth', 'Get-UrlStatus', 'Get-TcpAddresses', 'Start-TcpConnect', 'Test-TcpPorts', 'Get-SqlTcpTarget')))
 $Run  = @([pscustomobject]@{ Name = 'W3SVC'; State = 'Running' }, [pscustomobject]@{ Name = 'AppSvc'; State = 'Stopped' })
 $R = ConvertTo-AppHealth -Wanted @('W3SVC') -Found $Run
 Assert-That ($R.Ok -and $R.Text -eq 'OK: W3SVC Running') 'running service = OK' $R.Text
@@ -224,7 +224,23 @@ Assert-That ($E -eq 'threw') 'Get-UrlStatus throws when nothing answers'
 Write-Host '=== Access probe'
 $L2 = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0); $L2.Start(); $OpenPort = $L2.LocalEndpoint.Port
 $P = Test-TcpPorts -Targets @([pscustomobject]@{ Host = '127.0.0.1'; Port = $OpenPort }, [pscustomobject]@{ Host = '127.0.0.1'; Port = 1 }, [pscustomobject]@{ Host = 'no-such-host.invalid'; Port = 445 }) -TimeoutMs 1500
+# A name with two addresses (localhost: ::1 and 127.0.0.1), listener on IPv4 only
+$Ans = @{}
+$P2 = Test-TcpPorts -Targets @([pscustomobject]@{ Host = 'localhost'; Port = $OpenPort }) -TimeoutMs 1500 -Answered $Ans
+$LocalCount = @([System.Net.Dns]::GetHostAddresses('localhost')).Count
+# First address dead (TEST-NET, no answer), second one listening
+$Dead = [System.Net.IPAddress]::Parse('192.0.2.1')
+$Ms = try { Connect-TcpAny -Addresses @($Dead, [System.Net.IPAddress]::Loopback) -Port $OpenPort -TimeoutMs 1500 } catch { "ERR $($_.Exception.Message)" }
 $L2.Stop()
 Assert-That ($P["127.0.0.1:$OpenPort"] -eq $true -and $P['127.0.0.1:1'] -eq $false -and $P['no-such-host.invalid:445'] -eq $false) 'open port true, closed port and unknown host false' (($P.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')
+Assert-That ($P2["localhost:$OpenPort"] -eq $true) 'two addresses, one listening: port open' "$($P2["localhost:$OpenPort"])"
+if ($LocalCount -gt 1) {
+    Assert-That ("$($Ans["localhost:$OpenPort"])" -eq "1 $LocalCount") 'two addresses: answered count 1 of 2' "$($Ans["localhost:$OpenPort"])"
+}
+Assert-That ($Ms -is [int]) 'dead first address does not hide the good second one' "$Ms"
+$E = try { Connect-TcpAny -Addresses @($Dead, $Dead) -Port 445 -TimeoutMs 800; 'no throw' } catch { $_.Exception.Message }
+Assert-That ($E -like 'Port 445 unreachable*2 addresses*') 'no address answers: throws and names the count' "$E"
+$E = try { Test-TcpPort -ComputerName 'no-such-host.invalid' -Port 445 -TimeoutMs 800; 'no throw' } catch { $_.Exception.Message }
+Assert-That ($E -like 'Port 445 unreachable*') 'unknown host: Test-TcpPort throws' "$E"
 $T = Get-SqlTcpTarget 'sql-01.corp.example'
 Assert-That ($T.Port -eq 1433 -and (Get-SqlTcpTarget 'sql-01,14330').Port -eq 14330 -and $null -eq (Get-SqlTcpTarget 'sql-01\PROD')) 'SQL probe port: 1433 / host,port / named instance none'

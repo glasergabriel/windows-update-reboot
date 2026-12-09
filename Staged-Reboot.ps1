@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.16.1   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.16.2   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -315,7 +315,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.16.1'
+$ScriptVersion = '2.16.2'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -821,39 +821,94 @@ function Get-SecondsBetween {
 # ------------------------------------------------------------------------------
 # Network helpers
 # ------------------------------------------------------------------------------
-# Returns the connect time in ms. Throws if the port is not reachable.
+# Every DNS address of a name. TcpClient.BeginConnect(name) tries the
+# addresses one after another, so with a dead first address (for example a
+# second network card registered in DNS) the timeout ends before the good
+# address is tried, and the port looks closed. The checks below connect to
+# all addresses at once instead. On a DNS error the name itself is returned,
+# so the connect reports that error.
+function Get-TcpAddresses {
+    param([string]$ComputerName)
+    $A = @()
+    try { $A = @([System.Net.Dns]::GetHostAddresses($ComputerName)) } catch { }
+    if ($A.Count -eq 0) { return ,@($ComputerName) }
+    return ,$A
+}
+
+# Starts one TCP connect to an address ([IPAddress]) or a name ([string]).
+function Start-TcpConnect {
+    param([object]$Address, [int]$Port)
+    $Tcp = if ($Address -is [System.Net.IPAddress]) { New-Object System.Net.Sockets.TcpClient($Address.AddressFamily) } else { New-Object System.Net.Sockets.TcpClient }
+    try { return [PSCustomObject]@{ Tcp = $Tcp; Async = $Tcp.BeginConnect($Address, $Port, $null, $null) } }
+    catch { $Tcp.Close(); throw }
+}
+
+# Connects to all the addresses at once. Returns the time in ms until the
+# first one answered. Throws if none answers within the timeout.
+function Connect-TcpAny {
+    param([object[]]$Addresses, [int]$Port, [int]$TimeoutMs = 2000)
+    $Sw      = New-Stopwatch
+    $Pending = New-Object System.Collections.Generic.List[object]
+    $Err     = ''
+    try {
+        foreach ($A in $Addresses) {
+            try { $Pending.Add((Start-TcpConnect -Address $A -Port $Port)) } catch { $Err = Get-InnermostMessage $_.Exception }
+        }
+        while ($Pending.Count -gt 0) {
+            $Left = $TimeoutMs - [int]$Sw.ElapsedMilliseconds
+            if ($Left -le 0) { break }
+            $Handles = [System.Threading.WaitHandle[]]@($Pending.ToArray() | ForEach-Object { $_.Async.AsyncWaitHandle })
+            $I = [System.Threading.WaitHandle]::WaitAny($Handles, $Left, $false)
+            if ($I -eq [System.Threading.WaitHandle]::WaitTimeout) { break }
+            $C = $Pending[$I]
+            $Pending.RemoveAt($I)
+            try { $C.Tcp.EndConnect($C.Async); return [int]$Sw.ElapsedMilliseconds }
+            catch { $Err = Get-InnermostMessage $_.Exception }
+            finally { $C.Tcp.Close() }
+        }
+    } finally { foreach ($C in $Pending) { $C.Tcp.Close() } }
+    $Count = @($Addresses).Count
+    if ($Pending.Count -gt 0 -or -not $Err) { throw "Port $Port unreachable (timeout $TimeoutMs ms$(if ($Count -gt 1) { ", $Count addresses" }))" }
+    throw "Port $Port unreachable: $Err$(if ($Count -gt 1) { " ($Count addresses)" })"
+}
+
+# Returns the connect time in ms. Throws if the port is not reachable on any
+# DNS address of the name.
 function Test-TcpPort {
     param([string]$ComputerName, [int]$Port, [int]$TimeoutMs = 2000)
-    $Sw  = New-Stopwatch
-    $Tcp = New-Object System.Net.Sockets.TcpClient
-    try {
-        $Async = $Tcp.BeginConnect($ComputerName, $Port, $null, $null)
-        if (-not $Async.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) { throw "Port $Port unreachable (timeout $TimeoutMs ms)" }
-        try { $Tcp.EndConnect($Async) }
-        catch { throw "Port $Port unreachable: $(Get-InnermostMessage $_.Exception)" }
-        return [int]$Sw.ElapsedMilliseconds
-    } finally { $Tcp.Close() }
+    return (Connect-TcpAny -Addresses (Get-TcpAddresses $ComputerName) -Port $Port -TimeoutMs $TimeoutMs)
 }
 
 # Opens TCP connections to many host/port pairs at once (items with Host and
-# Port). Returns a hashtable "host:port" -> $true (open) / $false. Never throws.
+# Port), to every DNS address of each host. Returns a hashtable "host:port" ->
+# $true (open on at least one address) / $false. Never throws.
+# -Answered (optional) gets "host:port" -> [int[]](answering, total) for hosts
+# with more than one address.
 function Test-TcpPorts {
-    param([object[]]$Targets, [int]$TimeoutMs = 2000)
+    param([object[]]$Targets, [int]$TimeoutMs = 2000, [hashtable]$Answered)
     $Result = @{}
+    $Addrs  = @{}
     $Open   = New-Object System.Collections.Generic.List[object]
     foreach ($T in $Targets) {
         $Key = "$($T.Host):$($T.Port)"
         if ($Result.ContainsKey($Key)) { continue }
         $Result[$Key] = $false
-        $Tcp = New-Object System.Net.Sockets.TcpClient
-        try { $Open.Add([PSCustomObject]@{ Key = $Key; Tcp = $Tcp; Async = $Tcp.BeginConnect([string]$T.Host, [int]$T.Port, $null, $null) }) }
-        catch { $Tcp.Close() }
+        $H = [string]$T.Host
+        if (-not $Addrs.ContainsKey($H)) { $Addrs[$H] = Get-TcpAddresses $H }
+        if ($null -ne $Answered -and @($Addrs[$H]).Count -gt 1) { $Answered[$Key] = [int[]]@(0, @($Addrs[$H]).Count) }
+        foreach ($A in $Addrs[$H]) {
+            try { $C = Start-TcpConnect -Address $A -Port ([int]$T.Port); $Open.Add([PSCustomObject]@{ Key = $Key; Tcp = $C.Tcp; Async = $C.Async }) } catch { }
+        }
     }
     $Deadline = (Get-Date).AddMilliseconds($TimeoutMs)
     foreach ($O in $Open) {
         $Wait = [int][math]::Max(0, ($Deadline - (Get-Date)).TotalMilliseconds)
         try {
-            if ($O.Async.AsyncWaitHandle.WaitOne($Wait, $false)) { $O.Tcp.EndConnect($O.Async); $Result[$O.Key] = $true }
+            if ($O.Async.AsyncWaitHandle.WaitOne($Wait, $false)) {
+                $O.Tcp.EndConnect($O.Async)
+                $Result[$O.Key] = $true
+                if ($null -ne $Answered -and $Answered.ContainsKey($O.Key)) { $Answered[$O.Key][0]++ }
+            }
         } catch {
         } finally { $O.Tcp.Close() }
     }
@@ -2879,7 +2934,8 @@ function Invoke-Wave {
                 } else {
                     $St.Action = 'Skipped (SCCM busy)'
                     $St.Error  = $Sccm.Text
-                    Write-Log "[SCCM][$Server] SKIPPED - SCCM is still busy after the wait: $($Sccm.Text). Not rebooted." 'WARN' -Code 'server.skip.sccm'
+                    $After = if ($DryRun) { "(dry run: no wait; a live run waits up to $SccmBusyWaitMinutes min first)" } else { 'after the wait' }
+                    Write-Log "[SCCM][$Server] SKIPPED - SCCM is still busy $After`: $($Sccm.Text). Not rebooted." 'WARN' -Code 'server.skip.sccm'
                 }
                 continue
             }
@@ -3255,6 +3311,7 @@ function Complete-Run {
     $Ctx.Stage = 'FINAL'; $Ctx.Wave = ''; $Ctx.Server = ''
     if (-not $script:RunCompleted) {
         Write-Log "Run did not complete normally (abort before start, fatal error or Ctrl+C) - see the entries above." 'WARN' -Code 'run.incomplete'
+        if ($script:ExitCode -eq 0) { $script:ExitCode = 1 }
     }
     Unlock-AllServers
 
@@ -3641,7 +3698,8 @@ try {
             if ($SqlT) { $Probe.Add($SqlT) }
         }
     }
-    $PortOpen = Invoke-Timed "access probe ($($Probe.Count) TCP ports)" { Test-TcpPorts -Targets $Probe.ToArray() -TimeoutMs 2000 }
+    $AddrAnswered = @{}
+    $PortOpen = Invoke-Timed "access probe ($($Probe.Count) TCP ports)" { Test-TcpPorts -Targets $Probe.ToArray() -TimeoutMs 2000 -Answered $AddrAnswered }
     foreach ($Server in @($State.Keys)) {
         $Ctx.Server = $Server
         $St = $State[$Server]
@@ -3693,6 +3751,11 @@ try {
             if (-not $Ok) { $Blocked[$P.Name] = 1 + [int]$Blocked[$P.Name] }
         }
         if (-not $PortOpen["$($Server):445"]) { $Bad += 'SMB (TCP 445) not reachable - nothing can be done on this server' }
+        $Smb = $AddrAnswered["$($Server):445"]
+        if ($Smb -and $Smb[0] -gt 0 -and $Smb[0] -lt $Smb[1]) {
+            $Parts += "SMB answers on $($Smb[0]) of $($Smb[1]) DNS addresses"
+            Write-Log "[Access][$Server] TCP 445 answers on only $($Smb[0]) of $($Smb[1]) DNS addresses of this name. Remote calls that pick a dead address can be slow or fail - check DNS for an old or extra record." 'WARN' -Code 'precheck.access.dns'
+        }
         elseif ($null -eq $Pre) { $Bad += 'status not readable (see the pre-check error)' }
         if ($St.Wave -like $SqlWaveTag -and -not $InstallOnly) {
             $SqlT = Get-SqlTcpTarget $St.SqlInstance
@@ -3990,7 +4053,7 @@ try {
         if ($Expected -and $Check -ne 'OK') { $Msg += " | expected $Expected" }
         Write-Log $Msg $Level -Code 'build.check' -Data ([ordered]@{
             check = $Check; expected = $Expected; before = $Row.VersionBefore; after = $Row.VersionAfter
-            source = if ($P) { $P.BuildSource } else { '' }; changed = ($Row.VersionBefore -ne $Row.VersionAfter)
+            source = if ($P) { $P.BuildSource } else { '' }; changed = if ('Unknown' -in @($Row.VersionBefore, $Row.VersionAfter)) { $null } else { $Row.VersionBefore -ne $Row.VersionAfter }
         })
     }
     $Ctx.Server = ''

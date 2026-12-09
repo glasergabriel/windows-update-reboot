@@ -1098,6 +1098,15 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.16.2 Servers with more than one DNS address: the TCP checks (SMB 445,
+         RPC 135, WinRM, SQL) connect to all addresses at once. Before,
+         only the first address was tried within the timeout, so a dead
+         first address (an old or extra DNS record) showed the server as
+         UNREACHABLE although the other address worked. The pre-check now
+         warns when TCP 445 answers on only some of the addresses.
+         A run stopped with Ctrl+C reports exit code 1, not 0. In a dry
+         run, an SCCM-busy server says it was not waited for. The build
+         check no longer marks Unknown -> build as "changed".
   2.16.1 Security review: -InstallOnly writes the update files and
          install.cmd to C:\Windows\StagedReboot-Install\<KB> (was
          C:\Windows\Temp\...: any user could create that folder first and
