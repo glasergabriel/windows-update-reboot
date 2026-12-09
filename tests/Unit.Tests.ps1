@@ -221,6 +221,37 @@ Assert-That ($Codes[0] -eq 503 -and $Codes[1] -eq 401 -and $Codes[2] -eq 200) 'G
 $E = try { Get-UrlStatus -Url 'http://127.0.0.1:1/' -TimeoutSec 3; 'no error' } catch { 'threw' }
 Assert-That ($E -eq 'threw') 'Get-UrlStatus throws when nothing answers'
 
+Write-Host '=== RPC port check before the event log open'
+. ([scriptblock]::Create((Get-FunctionText 'Get-RpcPortBlock')))
+$EpmL = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0); $EpmL.Start(); $EpmPort = $EpmL.LocalEndpoint.Port
+$OpenL = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0); $OpenL.Start(); $DynOpen = $OpenL.LocalEndpoint.Port
+$Tmp = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0); $Tmp.Start(); $DynClosed = $Tmp.LocalEndpoint.Port; $Tmp.Stop()
+$If = [guid]'f6beaff7-1e19-4fbb-9f8f-b89e2018337c'
+# Fake endpoint mapper: per connection a bind_ack, then an ept_map reply with a tower naming the given port
+$Fake = [powershell]::Create().AddScript({
+    param($L, [guid]$If, [int[]]$Ports)
+    foreach ($P in $Ports) {
+        $C = $L.AcceptTcpClient(); $S = $C.GetStream(); $S.ReadTimeout = 5000
+        $Read = { $B = New-Object byte[] 16; $G = 0; while ($G -lt 16) { $G += $S.Read($B, $G, 16 - $G) }; $R = New-Object byte[] ([BitConverter]::ToUInt16($B, 8) - 16); $G = 0; while ($G -lt $R.Length) { $G += $S.Read($R, $G, $R.Length - $G) } }
+        $Send = { param([byte]$Type, [byte[]]$Body) $All = [byte[]]([byte[]](5, 0, $Type, 3, 0x10, 0, 0, 0) + [BitConverter]::GetBytes([uint16](16 + $Body.Length)) + [byte[]](0, 0, 1, 0, 0, 0) + $Body); $S.Write($All, 0, $All.Length) }
+        & $Read; & $Send 12 (New-Object byte[] 12)
+        & $Read; & $Send 2 ([byte[]]((New-Object byte[] 28) + $If.ToByteArray() + [byte[]](1, 0, 7, 2, 0, [byte]($P -shr 8), [byte]($P -band 255)) + (New-Object byte[] 8)))
+        $C.Close()
+    }
+}).AddArgument($EpmL).AddArgument($If).AddArgument([int[]]@($DynOpen, $DynClosed, 0))
+$FakeRun = $Fake.BeginInvoke()
+$R1 = Get-RpcPortBlock -ComputerName '127.0.0.1' -Interface $If -EpmPort $EpmPort
+Assert-That ($R1 -eq '') 'dynamic port answers: not blocked' "'$R1'"
+$R2 = Get-RpcPortBlock -ComputerName '127.0.0.1' -Interface $If -EpmPort $EpmPort
+Assert-That ($R2 -match "blocked .*Port $DynClosed unreachable") 'dynamic port does not answer: blocked, with the port' "'$R2'"
+$R3 = Get-RpcPortBlock -ComputerName '127.0.0.1' -Interface $If -EpmPort $EpmPort
+Assert-That ($R3 -eq '') 'no TCP port in the reply: cannot tell, the open is tried as before' "'$R3'"
+$null = $Fake.EndInvoke($FakeRun); $Fake.Dispose(); $EpmL.Stop(); $OpenL.Stop()
+$E = try { Get-RpcPortBlock -ComputerName '127.0.0.1' -Interface $If -EpmPort $DynClosed; 'no throw' } catch { $_.Exception.Message }
+Assert-That ($E -match "Port $DynClosed unreachable") 'endpoint mapper port closed: throws' $E
+$R4 = Get-RpcPortBlock -ComputerName 'localhost' -Interface ([guid]::NewGuid())
+Assert-That ($R4 -eq '') 'real endpoint mapper of this PC, unknown interface: cannot tell (not blocked)' "'$R4'"
+
 Write-Host '=== Access probe'
 $L2 = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0); $L2.Start(); $OpenPort = $L2.LocalEndpoint.Port
 $P = Test-TcpPorts -Targets @([pscustomobject]@{ Host = '127.0.0.1'; Port = $OpenPort }, [pscustomobject]@{ Host = '127.0.0.1'; Port = 1 }, [pscustomobject]@{ Host = 'no-such-host.invalid'; Port = 445 }) -TimeoutMs 1500
@@ -260,6 +291,14 @@ Assert-That ($null -eq (Get-RecentFailure $EventLogFailures 'quick')) 'a quick f
 Assert-That ($null -ne (Get-RecentFailure $EventLogFailures 'hung')) 'a hung failure is kept for the run'
 Clear-ServerFailures 'hung'
 Assert-That ($null -eq (Get-RecentFailure $EventLogFailures 'hung') -and $null -eq (Get-RecentFailure $WmiFailures 'hung')) 'reboot by the script clears all failures of the server'
+# Dynamic RPC port found blocked: no open (no 21 s hang), kept for the run like a hung open
+. ([scriptblock]::Create((Get-FunctionText 'Open-RemoteSystemLog')))
+function Get-RpcPortBlock { param([string]$ComputerName, [guid]$Interface) 'dynamic RPC port blocked (firewall?): Port 49667 unreachable (timeout 1500 ms)' }
+$Sw = [System.Diagnostics.Stopwatch]::StartNew()
+$E = try { $null = Open-RemoteSystemLog -ComputerName 'blocked-host.invalid' -XPath '*'; 'no throw' } catch { $_.Exception.Message }
+Assert-That ($E -match 'event log not reachable over RPC: dynamic RPC port blocked' -and $Sw.ElapsedMilliseconds -lt 5000) 'blocked dynamic port: fails at once with the reason' $E
+Assert-That ((Get-RecentFailure $EventLogFailures 'blocked-host.invalid').Hung) 'blocked dynamic port: kept for the run (hung)'
+Remove-Item Function:\Get-RpcPortBlock
 
 Write-Host '=== Parallel checks'
 . ([scriptblock]::Create((Get-FunctionText 'Start-ServerChecks', 'Get-ServerCheck', 'Stop-ServerChecks')))

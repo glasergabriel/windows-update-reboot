@@ -1086,6 +1086,11 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
     tried again for 5 minutes - for the rest of the run if the call hung
     10 s or more (a firewall dropping RPC), until the script reboots that
     server. The same holds for WinRM and WMI (DCOM).
+    Before opening the event log the script asks the server's endpoint
+    mapper (TCP 135) for the event log's dynamic port and tries a TCP
+    connect to it (1.5 s). A port that does not answer counts as a hung
+    call: the open is not tried at all. Reason: a blocked open hangs ~21 s
+    and, while it hangs, every other event log open of the run waits too.
   * The admin host is detected by name (and localhost / 127.0.0.1 / ::1):
     a CSV line with the admin host's real IP address is not caught.
   * The build check does not ask WSUS or Microsoft which update is the
@@ -1108,6 +1113,13 @@ Server "Skipped (SCCM busy)" or "Deferred (SCCM busy)"
 ------------------------------------------------------------------------------
 14. CHANGE HISTORY
 ------------------------------------------------------------------------------
+  2.18.2 Stage 1 with parallel checks took 150 s on 33 servers instead of
+         ~40 s: each server whose dynamic RPC ports are blocked hung its
+         event log open for 21 s, and the Windows event log API made the
+         event log opens of all other servers wait meanwhile (healthy
+         servers took exactly 21/42/63 s). Now the event log's port is
+         looked up in the endpoint mapper and tested first (1.5 s); a
+         blocked port is not opened.
   2.18.1 / Update-ExpectedBuilds.ps1 1.8.1: ExpectedBuildsPath in
          Staged-Reboot.settings.psd1 - where Update-ExpectedBuilds writes
          the file and Staged-Reboot reads it (parameters still win).

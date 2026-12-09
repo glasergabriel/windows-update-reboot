@@ -1,4 +1,4 @@
-# Staged-Reboot.ps1 - version 2.18.1   (keep in sync with $ScriptVersion below)
+# Staged-Reboot.ps1 - version 2.18.2   (keep in sync with $ScriptVersion below)
 
 <#
 .SYNOPSIS
@@ -316,7 +316,7 @@ $ConfirmPreference     = "None"
 # stops at this record, so only this run's errors reach the debug log.
 $ErrorMarker = if ($Error.Count -gt 0) { $Error[0] } else { $null }
 
-$ScriptVersion = '2.18.1'
+$ScriptVersion = '2.18.2'
 
 # >>> EXECUTION SETTINGS (from parameters - see Get-Help .\Staged-Reboot.ps1 -Full) <<<
 $DryRun         = -not $Live           # no -Live = simulate only, NOTHING is changed on servers
@@ -882,6 +882,130 @@ function Test-TcpPort {
     return (Connect-TcpAny -Addresses (Get-TcpAddresses $ComputerName) -Port $Port -TimeoutMs $TimeoutMs)
 }
 
+# ------------------------------------------------------------------------------
+# Is the dynamic TCP port of an RPC interface blocked? Asks the endpoint mapper
+# (TCP 135, no login needed; DCE/RPC ept_map) for the interface's port, then
+# opens a TCP connection to that port on the same address.
+# Returns the reason when the port does not answer within -TimeoutMs, '' when
+# it answers or when the endpoint mapper's reply cannot be used (then the
+# caller simply tries, as without this check). Throws when TCP 135 itself is
+# not reachable.
+# Why: a firewall that drops the dynamic ports makes an RPC open hang ~21 s,
+# and the event log API makes every other event log open of this process
+# wait during that time (seen with parallel checks: 21/42/63 s for healthy
+# servers).
+# ------------------------------------------------------------------------------
+function Get-RpcPortBlock {
+    param([string]$ComputerName, [guid]$Interface, [uint16]$Version = 1, [int]$TimeoutMs = 1500, [int]$EpmPort = 135)   # -EpmPort: tests only
+    $Ndr = [guid]'8a885d04-1ceb-11c9-9fe8-08002b104860'   # NDR transfer syntax 2.0
+    $Epm = [guid]'e1af8308-5d1f-11c9-91a4-08002b14a0fa'   # endpoint mapper 3.0
+
+    # The first address that answers on the endpoint mapper port
+    $Tcp  = $null
+    $Addr = $null
+    $Err  = ''
+    $Addrs = Get-TcpAddresses $ComputerName   # one array (not unrolled)
+    foreach ($A in $Addrs) {
+        $C = $null
+        try {
+            $C = Start-TcpConnect -Address $A -Port $EpmPort
+            if (-not $C.Async.AsyncWaitHandle.WaitOne($TimeoutMs, $false)) { $Err = "timeout $TimeoutMs ms"; $C.Tcp.Close(); continue }
+            $C.Tcp.EndConnect($C.Async)
+            $Tcp = $C.Tcp; $Addr = $A
+            break
+        } catch {
+            $Err = Get-InnermostMessage $_.Exception
+            if ($null -ne $C) { $C.Tcp.Close() }
+        }
+    }
+    if ($null -eq $Tcp) { throw "Port $EpmPort unreachable ($Err)" }
+
+    try {
+        $Stream = $Tcp.GetStream()
+        $Stream.ReadTimeout  = $TimeoutMs
+        $Stream.WriteTimeout = $TimeoutMs
+        $NewPdu = {
+            param([byte]$Type, [byte[]]$Body)
+            $M = New-Object System.IO.MemoryStream
+            $W = New-Object System.IO.BinaryWriter($M)
+            $W.Write([byte]5); $W.Write([byte]0); $W.Write($Type); $W.Write([byte]3)   # version 5.0, first+last fragment
+            $W.Write([byte[]](0x10, 0, 0, 0))                                         # little endian, ASCII, IEEE
+            $W.Write([uint16](16 + $Body.Length)); $W.Write([uint16]0); $W.Write([uint32]1)
+            $W.Write($Body); $W.Flush()
+            return ,$M.ToArray()
+        }
+        $ReadPdu = {
+            $Buf = New-Object byte[] 16
+            $Got = 0
+            while ($Got -lt 16) { $N = $Stream.Read($Buf, $Got, 16 - $Got); if ($N -le 0) { throw 'connection closed' }; $Got += $N }
+            $Len = [BitConverter]::ToUInt16($Buf, 8)
+            if ($Len -lt 16 -or $Len -gt 65000) { throw "bad fragment length $Len" }
+            $Pdu = New-Object byte[] $Len
+            [Array]::Copy($Buf, $Pdu, 16)
+            while ($Got -lt $Len) { $N = $Stream.Read($Pdu, $Got, $Len - $Got); if ($N -le 0) { throw 'connection closed' }; $Got += $N }
+            return ,$Pdu
+        }
+
+        # Bind to the endpoint mapper interface
+        $M = New-Object System.IO.MemoryStream; $W = New-Object System.IO.BinaryWriter($M)
+        $W.Write([uint16]4280); $W.Write([uint16]4280); $W.Write([uint32]0)     # max xmit/recv fragment, association group
+        $W.Write([byte]1); $W.Write([byte]0); $W.Write([uint16]0)               # one context
+        $W.Write([uint16]0); $W.Write([byte]1); $W.Write([byte]0)               # context 0, one transfer syntax
+        $W.Write($Epm.ToByteArray()); $W.Write([uint16]3); $W.Write([uint16]0)
+        $W.Write($Ndr.ToByteArray()); $W.Write([uint32]2); $W.Flush()
+        $Bind = & $NewPdu 11 $M.ToArray()
+        $Stream.Write($Bind, 0, $Bind.Length)
+        $Ack = & $ReadPdu
+        if ($Ack[2] -ne 12) { return '' }   # no bind_ack: cannot tell
+
+        # The tower to look up: interface, NDR, connection-oriented RPC, TCP, IP
+        $M = New-Object System.IO.MemoryStream; $X = New-Object System.IO.BinaryWriter($M)
+        $X.Write([uint16]5)
+        $X.Write([uint16]19); $X.Write([byte]0x0d); $X.Write($Interface.ToByteArray()); $X.Write([uint16]$Version); $X.Write([uint16]2); $X.Write([uint16]0)
+        $X.Write([uint16]19); $X.Write([byte]0x0d); $X.Write($Ndr.ToByteArray()); $X.Write([uint16]2); $X.Write([uint16]2); $X.Write([uint16]0)
+        $X.Write([uint16]1); $X.Write([byte]0x0b); $X.Write([uint16]2); $X.Write([uint16]0)
+        $X.Write([uint16]1); $X.Write([byte]0x07); $X.Write([uint16]2); $X.Write([uint16]0)
+        $X.Write([uint16]1); $X.Write([byte]0x09); $X.Write([uint16]4); $X.Write([uint32]0)
+        $X.Flush()
+        $Tower = $M.ToArray()
+
+        # ept_map (opnum 3): object (nil), tower, empty context handle, max 4 towers
+        $M = New-Object System.IO.MemoryStream; $S = New-Object System.IO.BinaryWriter($M)
+        $S.Write([uint32]1); $S.Write((New-Object byte[] 16))
+        $S.Write([uint32]2); $S.Write([uint32]$Tower.Length); $S.Write([uint32]$Tower.Length); $S.Write($Tower)
+        while ($M.Length % 4) { $S.Write([byte]0) }
+        $S.Write((New-Object byte[] 20)); $S.Write([uint32]4); $S.Flush()
+        $Stub = $M.ToArray()
+        $M = New-Object System.IO.MemoryStream; $W = New-Object System.IO.BinaryWriter($M)
+        $W.Write([uint32]$Stub.Length); $W.Write([uint16]0); $W.Write([uint16]3); $W.Write($Stub); $W.Flush()
+        $Req = & $NewPdu 0 $M.ToArray()
+        $Stream.Write($Req, 0, $Req.Length)
+        $Resp = & $ReadPdu
+        if ($Resp[2] -ne 2) { return '' }   # fault: cannot tell
+
+        # Find a returned tower for this interface and read its TCP port (big endian)
+        $Id   = $Interface.ToByteArray()
+        $Port = 0
+        for ($I = 24; $I -le $Resp.Length - 16 -and $Port -eq 0; $I++) {
+            $Match = $true
+            for ($K = 0; $K -lt 16; $K++) { if ($Resp[$I + $K] -ne $Id[$K]) { $Match = $false; break } }
+            if (-not $Match) { continue }
+            for ($J = $I + 16; $J -le $Resp.Length - 7; $J++) {
+                if ($Resp[$J] -eq 1 -and $Resp[$J + 1] -eq 0 -and $Resp[$J + 2] -eq 7 -and $Resp[$J + 3] -eq 2 -and $Resp[$J + 4] -eq 0) {
+                    $Port = [int]$Resp[$J + 5] * 256 + [int]$Resp[$J + 6]
+                    break
+                }
+            }
+        }
+        if ($Port -le 0) { return '' }   # not registered or not readable: the real call says why
+    } catch {
+        return ''   # the endpoint mapper did not answer as expected: cannot tell
+    } finally { $Tcp.Close() }
+
+    try { $null = Connect-TcpAny -Addresses @($Addr) -Port $Port -TimeoutMs $TimeoutMs; return '' }
+    catch { return "dynamic RPC port blocked (firewall?): $(Get-InnermostMessage $_.Exception)" }
+}
+
 # Opens TCP connections to many host/port pairs at once (items with Host and
 # Port), to every DNS address of each host. Returns a hashtable "host:port" ->
 # $true (open on at least one address) / $false. Never throws.
@@ -944,6 +1068,7 @@ function Get-DnsSummary {
 # a blocked RPC call can hang for 20+ s and status checks run every few seconds.
 # A call that HUNG (10 s or more: a firewall dropping the RPC ports) is not
 # tried again for the rest of the run, until this script reboots the server.
+# The same for a dynamic port found blocked before the open (Get-RpcPortBlock).
 # Returns Session + Reader (close with Close-RemoteSystemLog). Throws on failure.
 # ------------------------------------------------------------------------------
 $EventLogFailures    = @{}
@@ -978,8 +1103,10 @@ function Open-RemoteSystemLog {
 
     $Sw      = New-Stopwatch
     $Session = $null
+    $Blocked = ''
     try {
-        $null    = Test-TcpPort -ComputerName $ComputerName -Port 135 -TimeoutMs 1500
+        $Blocked = Get-RpcPortBlock -ComputerName $ComputerName -Interface 'f6beaff7-1e19-4fbb-9f8f-b89e2018337c'   # MS-EVEN6, the event log API
+        if ($Blocked) { throw $Blocked }
         $Session = New-Object System.Diagnostics.Eventing.Reader.EventLogSession($ComputerName)
         $Query   = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery(
             'System', [System.Diagnostics.Eventing.Reader.PathType]::LogName, $XPath)
@@ -991,7 +1118,7 @@ function Open-RemoteSystemLog {
     } catch {
         if ($null -ne $Session) { $Session.Dispose() }
         $Reason = "event log not reachable over RPC: $(Get-InnermostMessage $_.Exception)"
-        Set-RecentFailure $EventLogFailures $ComputerName $Reason -Ms $Sw.ElapsedMilliseconds
+        Set-RecentFailure $EventLogFailures $ComputerName $Reason -Ms $(if ($Blocked) { $HungFailureMs } else { $Sw.ElapsedMilliseconds })
         throw $Reason
     }
 }
@@ -2533,7 +2660,7 @@ $CheckFunctions = @(
     'Close-RemoteSystemLog', 'Connect-TcpAny', 'ConvertTo-RemoteState', 'ConvertTo-SccmState', 'Format-Flag',
     'Format-Time', 'Format-Uptime', 'Get-ErrorDetail', 'Get-InnermostMessage', 'Get-PendingRebootState',
     'Get-RecentFailure', 'Get-RemoteBootTime', 'Get-RemoteOsInfo', 'Get-RemoteRebootEvents', 'Get-SccmUpdateState',
-    'Get-ServerStatus', 'Get-StateViaWinRm', 'Get-StateViaWmi', 'Get-TcpAddresses', 'New-Stopwatch',
+    'Get-RpcPortBlock', 'Get-ServerStatus', 'Get-StateViaWinRm', 'Get-StateViaWmi', 'Get-TcpAddresses', 'New-Stopwatch',
     'Open-RemoteSystemLog', 'Set-RecentFailure', 'Start-TcpConnect', 'Test-TcpPort', 'Write-LogError', 'Write-RebootEvents'
 )
 $CheckVariables = @('FailureRetryMinutes', 'HungFailureMs', 'HklmHive', 'WinRmOptions', 'WmiOptions', 'SccmBusyStates', 'SccmEvalStates', 'LevelRank', 'FileMinRank')
